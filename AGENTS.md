@@ -15,6 +15,9 @@ For cross-service architecture, auth contracts, and stack rules, read the files 
 - **Never hardcode secrets.** All config comes from `config/.env` via `process.env`.
 - **Always register new conversations in `BotConversations.getList()`** in `src/conversations/index.ts`. An unregistered conversation is unreachable.
 - **Call dom-api inside conversations only through `safeExternal`.** Replay re-runs the conversation with the first update's possibly expired token; a direct call that fails or returns different data diverges the replay and conversations v1 waits forever, blocking the user's update queue. A plain `conversation.external` would persist the raw AxiosError (JWT header, request body) in the session; return only the data the conversation needs.
+- Use `safeCourseExternal(conversation, "read" | "write", task)` for versioned course operations. Return only the data the caller needs from `task`. A recorded success reuses its receipt. A fresh HTTP acknowledgement can cover either an initial write or an exact repeat. Keep the actor, selected ID, confirmed body and original token together. An uncertain write permits a read under current access. An `OPENING_BUSY` read hint identifies a blocking request and never authorizes a POST.
+- Use the lower `MenuBlock` keyboard for course navigation and resolve writes against the selected target and current actor. Persist the manual command in the existing session at a wait before its first POST and distinguish a draft from an uncertain write. Replay session mutations inside `conversation.external` and use the latest authenticated context for subsequent HTTP calls.
+- Resolve course queue buttons against the currently displayed keyboard and keep the full ID and API version in conversation state. Re-read selected detail before actions and at form submission. The per-chat session stores the Telegram detail message ID so recovery can close it after access changes.
 - **Bump `CONVERSATION_VERSION` for replay-incompatible changes.** Increment `src/common/consts/conversationVersion.ts` when a release changes conversation waits, Telegram/external call order, menu/form branching, shared MenuBlock/Form/Quiz replay behavior, or the conversations dependency. Logging-only and deployment-only changes do not require a bump.
 
 ## Do Not Do
@@ -265,6 +268,10 @@ type SessionData = {
   psychologist?: PsychologistDto; // omitted means unknown, not applicable, or a confirmed absence that must be retried
   selectedQuiz?: ObjectId;
   quizAnswers: QuizGivenAnswers;
+  manualClientForm?: ManualClientForm;
+  courseDetailMessageId?: number;
+  courseDetailRetainedContent?: true | string; // approved summary without protected text
+  courseDetailCleanup?: CourseDetailCleanup[]; // message IDs and cleanup status
   interactionState?: InteractionState; // replay/access compatibility and pending recovery
   menuDeepLink?: DeepLink;              // per-session notification navigation intent
   syncedCommandsKey?: string;           // last successful private command plan
@@ -272,6 +279,8 @@ type SessionData = {
 ```
 
 Session key: `${ctx.from.id}/${ctx.chat.id}` — per-user, per-chat. Storage: MongoDB via `@grammyjs/storage-mongodb`.
+
+The manual client POST records its operation and attempt IDs under `manual-client-attempt/<session key>` before writing to the API. A mismatch with the conversation's saved attempt means the previous delivery may have executed.
 
 Update present session values with direct assignment or `Object.assign(ctx.session, { ... })`. Delete optional properties when clearing them; assigning `undefined` may persist BSON `null`. A confirmed missing psychologist profile is not cached and is retried on the next eligible interaction.
 

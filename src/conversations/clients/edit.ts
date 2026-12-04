@@ -1,71 +1,50 @@
-import { safeExternal } from "@/common/utils/safeExternal"
-import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
-import { editClient } from "@/api/controllerPsychologists/editClient"
-import { ClientDto } from "@/common/dto/client.dto"
-import { TherapySessionDto } from "@/common/dto/therapySession.dto"
-import { BOT_ERRORS } from "@/common/enums/botErrors"
-import { MyContext } from "@/common/types/myContext"
-import { ReplyMarkup } from "@/common/utils/replyMarkup"
+import { safeCourseExternal } from "@/api/common/courseOutcome"
+import { editClientEntry } from "@/api/controllerPsychologists/clientEntry"
+import type { ClientDto } from "@/common/dto/client.dto"
 import { FORM_INPUT_TYPES } from "@/components/Form/enums/formInputTypes"
 import { FORM_RESULT_STATUSES } from "@/components/Form/enums/formResultStatuses"
 import { createForm } from "@/components/Form/form"
-import { Conversation } from "@grammyjs/conversations"
+import {
+  reportCourseWriteFailure,
+  type CourseSubmitGuard,
+} from "@/conversations/coursePrompt"
 import { CONVERSATION_NAMES } from "../enums/conversationNames"
-import { BotConversation } from "../types/botConversation"
-import { ConversationResult } from "../types/conversationResult"
+import type { BotConversation } from "../types/botConversation"
 
 const clientEdit: BotConversation = {
-  getName() {
-    return CONVERSATION_NAMES.CLIENT_EDIT
-  },
-
-  getConversation(client: ClientDto, _sessions: Array<TherapySessionDto>) {
-    return async (
-      conversation: Conversation<MyContext>,
-      ctx: MyContext
-    ): Promise<ConversationResult | undefined> => {
-      const inputs = [
+  getName: () => CONVERSATION_NAMES.CLIENT_EDIT,
+  getConversation:
+    (client: ClientDto & { clientEntryId: string }, guard: CourseSubmitGuard) =>
+    async (conversation, ctx) => {
+      const form = createForm(conversation, ctx, [
         {
           name: "descr",
           alias: "описание",
           type: FORM_INPUT_TYPES.STRING,
           owner: client.user.name,
         },
-      ] as const
-      const form = createForm(conversation, ctx, inputs)
-      const formResult = await form.requestData()
-
-      const clientResult = { ...client }
-      if (formResult.status === FORM_RESULT_STATUSES.FINISHED) {
-        let result = false
-        try {
-          result = await safeExternal(conversation, async () => {
-            return await editClient(ctx, client.user._id, {
-              descr: formResult.data.descr,
-            })
-          })
-        } catch (e) {
-          conversation.log(BOT_ERRORS.REQUEST, getSafeErrorDetails(e))
-        } finally {
-          if (result === true) {
-            Object.assign(clientResult, formResult.data)
-            await ctx.reply("*Описание изменено*", ReplyMarkup.parseModeV2)
-          } else {
-            await ctx.reply(
-              "*Не удалось изменить описание*",
-              ReplyMarkup.parseModeV2
-            )
-          }
-        }
-
-        return result
-          ? {
-              stepsBack: 2,
-            }
-          : undefined
+      ] as const)
+      const result = await form.requestData()
+      const current = form.currentContext
+      if (result.status !== FORM_RESULT_STATUSES.FINISHED)
+        return { ctx: current }
+      if (!(await guard(current))) return { ctx: current, stepsBack: 2 }
+      const outcome = await safeCourseExternal(conversation, "write", () =>
+        editClientEntry(current, client.clientEntryId, {
+          descr: result.data.descr,
+        })
+      )
+      if (outcome.kind === "success") {
+        await current.reply("Описание изменено.")
+        return { ctx: current, stepsBack: 2 }
       }
-    }
-  },
+      await reportCourseWriteFailure(
+        current,
+        outcome,
+        "Не удалось изменить описание."
+      )
+      return { ctx: current }
+    },
 }
 
 export default clientEdit

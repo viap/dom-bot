@@ -15,8 +15,8 @@ export type TherapyRequestDto = {
   name: string
   descr: string
 
-  user?: UserDto
-  psychologist?: PsychologistDto
+  user?: UserDto | null
+  psychologist?: Omit<PsychologistDto, "clients"> | null
 
   contacts: Array<ContactDto>
 

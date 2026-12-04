@@ -1,52 +1,35 @@
-import { safeExternal } from "@/common/utils/safeExternal"
-import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
-import { deleteClient } from "@/api/controllerPsychologists/deleteClient"
-import { ClientDto } from "@/common/dto/client.dto"
-import { TherapySessionDto } from "@/common/dto/therapySession.dto"
-import { BOT_ERRORS } from "@/common/enums/botErrors"
-import { MyContext } from "@/common/types/myContext"
-import { ReplyMarkup } from "@/common/utils/replyMarkup"
-import { Conversation } from "@grammyjs/conversations"
+import { safeCourseExternal } from "@/api/common/courseOutcome"
+import { deleteClientEntry } from "@/api/controllerPsychologists/clientEntry"
+import type { ClientDto } from "@/common/dto/client.dto"
+import {
+  reportCourseWriteFailure,
+  type CourseSubmitGuard,
+} from "@/conversations/coursePrompt"
 import { CONVERSATION_NAMES } from "../enums/conversationNames"
-import { BotConversation } from "../types/botConversation"
-import { ConversationResult } from "../types/conversationResult"
+import type { BotConversation } from "../types/botConversation"
 
 const clientDelete: BotConversation = {
-  getName() {
-    return CONVERSATION_NAMES.CLIENT_DELETE
-  },
-
-  getConversation(client: ClientDto, _sessions: Array<TherapySessionDto>) {
-    return async (
-      conversation: Conversation<MyContext>,
-      ctx: MyContext
-    ): Promise<ConversationResult | undefined> => {
-      let result = false
-
-      try {
-        result = await safeExternal(conversation, async () => {
-          return await deleteClient(ctx, client.user._id)
-        })
-      } catch (e) {
-        conversation.log(BOT_ERRORS.REQUEST, getSafeErrorDetails(e))
-      } finally {
-        if (result === true) {
-          await ctx.reply("*Клиент удален*", ReplyMarkup.parseModeV2)
-        } else {
-          await ctx.reply(
-            "*Клиента удалить не удалось*",
-            ReplyMarkup.parseModeV2
-          )
-        }
+  getName: () => CONVERSATION_NAMES.CLIENT_DELETE,
+  getConversation:
+    (
+      client: ClientDto & { clientEntryId: string },
+      guard?: CourseSubmitGuard
+    ) =>
+    async (conversation, ctx) => {
+      if (guard && !(await guard(ctx))) return { ctx, stepsBack: 2 }
+      const outcome = await safeCourseExternal(conversation, "write", () =>
+        deleteClientEntry(ctx, client.clientEntryId)
+      )
+      if (outcome.kind === "success") {
+        await ctx.reply("Карточка клиента удалена.")
+        return { stepsBack: 2 }
       }
-
-      return result
-        ? {
-            stepsBack: 2,
-          }
-        : undefined
-    }
-  },
+      await reportCourseWriteFailure(
+        ctx,
+        outcome,
+        "Не удалось удалить карточку клиента."
+      )
+    },
 }
 
 export default clientDelete

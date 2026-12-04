@@ -10,14 +10,17 @@ export enum MENU_ITEM_TYPES {
   ALL_THERAPY_REQUESTS = "allTherapyRequests",
   ALL_THERAPY_REQUESTS_NEW = "allTherapyRequestsNew",
   ALL_THERAPY_REQUESTS_ACCEPTED = "allTherapyRequestsAccepted",
+  ALL_THERAPY_REQUESTS_ARCHIVE = "allTherapyRequestsArchive",
 
   CLIENTS = "clients",
   CLIENTS_LIST = "clientsList",
+  CLIENTS_ARCHIVE = "clientsArchive",
   CLIENTS_ADD = "clientsAdd",
 
   THERAPY_REQUESTS = "therapyRequests",
   THERAPY_REQUESTS_NEW = "therapyRequestsNew",
   THERAPY_REQUESTS_ACCEPTED = "therapyRequestsAccepted",
+  THERAPY_REQUESTS_ARCHIVE = "therapyRequestsArchive",
   THERAPY_REQUESTS_SEND = "therapyRequestsSend",
 
   PERSONAL_STATISTIC = "personalStatistic",

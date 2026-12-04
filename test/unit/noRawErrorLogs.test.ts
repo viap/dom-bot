@@ -1,3 +1,7 @@
+import { apiClient } from "@/api/common/apiClient"
+import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
+import { withMockedApiClient } from "../helpers/apiClientMock"
+import { rejectHttp, entryId } from "../helpers/courseApi"
 import assert from "node:assert/strict"
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
@@ -30,4 +34,66 @@ describe("error logging", () => {
 
     assert.deepEqual(offenders, [])
   })
+})
+
+describe("archive comment privacy", () => {
+  for (const debug of ["true", "false"]) {
+    it(`omits private request, detail and error data with API_DEBUG=${debug}`, async (t) => {
+      const previous = {
+        NODE_ENV: process.env.NODE_ENV,
+        API_DEBUG: process.env.API_DEBUG,
+      }
+      t.after(() => {
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+      })
+      const captured: unknown[][] = []
+      for (const level of ["debug", "info", "error"] as const)
+        t.mock.method(console, level, (...args: unknown[]) =>
+          captured.push(args)
+        )
+      process.env.NODE_ENV = "dev"
+      process.env.API_DEBUG = debug
+      const detail = {
+        history: [{ comment: "PRIVATE_HISTORY" }],
+        archive: { comment: "PRIVATE_COMMENT" },
+      }
+      const mock = withMockedApiClient((config) => {
+        if (config.method === "post")
+          rejectHttp(config, 409, { message: "PRIVATE_BODY", ...detail })
+        return { status: 200, data: detail }
+      })
+      t.after(mock.restore)
+      const path = "http://test/psychologists/me/clients/" + entryId
+      const config = {
+        headers: {
+          authorization: "Bearer PRIVATE_JWT",
+          "X-Test": "PRIVATE_HEADER",
+        },
+        params: { text: "PRIVATE_PARAM" },
+      }
+      assert.deepEqual((await apiClient.get(path, config)).data, detail)
+      await assert.rejects(
+        apiClient.post(
+          path + "/archive?trace=PRIVATE_QUERY",
+          { comment: "PRIVATE_COMMENT" },
+          config
+        ),
+        (error) => {
+          assert.doesNotMatch(
+            JSON.stringify(getSafeErrorDetails(error)),
+            /PRIVATE|Bearer|Authorization/
+          )
+          return true
+        }
+      )
+      assert.ok(captured.length > 0)
+      assert.doesNotMatch(
+        JSON.stringify(captured),
+        /PRIVATE|Bearer|Authorization/
+      )
+    })
+  }
 })

@@ -24,6 +24,7 @@ const defaultMenu = {
       items: [
         mappedMenuItemsList[MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_NEW],
         mappedMenuItemsList[MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ACCEPTED],
+        mappedMenuItemsList[MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ARCHIVE],
       ],
     },
     {
@@ -52,6 +53,7 @@ const defaultMenu = {
             },
           ],
         },
+        mappedMenuItemsList[MENU_ITEM_TYPES.CLIENTS_ARCHIVE],
       ],
     },
     {
@@ -82,6 +84,7 @@ const defaultMenu = {
       items: [
         mappedMenuItemsList[MENU_ITEM_TYPES.THERAPY_REQUESTS_NEW],
         mappedMenuItemsList[MENU_ITEM_TYPES.THERAPY_REQUESTS_ACCEPTED],
+        mappedMenuItemsList[MENU_ITEM_TYPES.THERAPY_REQUESTS_ARCHIVE],
       ],
     },
     {

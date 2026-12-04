@@ -1,0 +1,319 @@
+import { getTherapySessions } from "@/api/controllerTherapySessions/getTherapySessions"
+import {
+  clientGenderLabels,
+  requestCategoryLabels,
+} from "@/common/consts/therapyRequestAnalytics"
+import { currentUserAlias } from "@/common/consts/currentUserAlias"
+import type { ClientDetail, RequestDetail } from "@/common/dto/course.dto"
+import type { ClientDto } from "@/common/dto/client.dto"
+import type { TherapySessionDto } from "@/common/dto/therapySession.dto"
+import type { MyContext } from "@/common/types/myContext"
+import { ROLES } from "@/common/enums/roles"
+import { SocialNetworks } from "@/common/enums/socialNetworks"
+import { getLocalDateString } from "@/common/utils/getLocalDateString"
+import { getLocalTimeString } from "@/common/utils/getLocalTimeString"
+import { getTextOfContactsData } from "@/common/utils/getTextOfContactsData"
+import { getTextOfData } from "@/common/utils/getTextOfData"
+import { ReplyMarkup } from "@/common/utils/replyMarkup"
+import { courseTransitionOffer } from "@/conversations/courseTransition"
+import { CONVERSATION_NAMES as CONVERSATION } from "@/conversations/enums/conversationNames"
+import type {
+  NewCourseSessionTarget,
+  SessionFormDefaults,
+} from "@/conversations/therapySessions/add"
+import { SUBMENU_TYPES } from "../enums/submenuTypes"
+import type { PartialMenuBlockItemsProps } from "../types/menuBlockItemsProps"
+import {
+  courseArchiveFields,
+  idOrNull,
+  type CourseSelection,
+} from "./courseQueue"
+
+const snippet = (value: string | undefined, length = 700) =>
+  value && value.length > length ? value.slice(0, length) + "…" : value
+
+const action = (
+  name: string,
+  conversation: CONVERSATION,
+  props: unknown[]
+) => ({
+  name,
+  conversation,
+  props,
+})
+
+export function courseCard(
+  ctx: MyContext,
+  selection: CourseSelection,
+  detail: ClientDetail | RequestDetail,
+  includeHistory = false
+) {
+  const items: PartialMenuBlockItemsProps[] = []
+  let sessionTarget: NewCourseSessionTarget | undefined
+  const lines: Array<string | false | undefined> = []
+  const current =
+    detail.caseCode === undefined &&
+    detail.status !== "archived" &&
+    !detail.resumeTransition &&
+    !!selection.version
+  const transition = courseTransitionOffer(ctx, selection, detail)
+  if ("_id" in detail) {
+    const roles = ctx.session.user?.roles ?? []
+    const psychologist = detail.psychologist?.user
+    const psychologistTelegram =
+      selection.scope === SUBMENU_TYPES.ALL_THERAPY_REQUESTS
+        ? psychologist?.contacts?.find(
+            (contact) => contact.network === SocialNetworks.Telegram
+          )?.username
+        : undefined
+    lines.push(
+      getTextOfData("", {
+        Имя: snippet(detail.name, 160),
+        "Дата и время": Number.isFinite(Date.parse(detail.createdAt))
+          ? getLocalDateString(detail.createdAt) +
+            " в " +
+            getLocalTimeString(detail.createdAt)
+          : undefined,
+        Запрос: snippet(detail.descr),
+        Пол: detail.clientGender && clientGenderLabels[detail.clientGender],
+        Категория:
+          detail.requestCategory &&
+          requestCategoryLabels[detail.requestCategory],
+        Психолог:
+          psychologist?.name &&
+          [
+            snippet(psychologist.name, 120),
+            psychologistTelegram && "@" + psychologistTelegram,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        "Заявка принята": detail.accepted ? "да" : "нет",
+      }),
+      getTextOfContactsData(detail.contacts?.slice(0, 8) ?? [])
+    )
+    const props = [
+      {
+        _id: detail._id,
+        name: detail.name,
+        descr: detail.descr,
+        ...(detail.psychologist?._id && {
+          psychologist: { _id: detail.psychologist._id },
+        }),
+        ...(detail.caseCode === undefined && {
+          expectedVersion: detail.expectedVersion,
+        }),
+        ...(detail.acceptancePending && { acceptancePending: true }),
+      },
+    ]
+    if (selection.scope === SUBMENU_TYPES.PSYCHOLOGIST_THERAPY_REQUESTS) {
+      const requestDate = selection.requestActionDate
+        ? " от " + selection.requestActionDate
+        : ""
+      if (
+        detail.status === "pending" &&
+        !detail.accepted &&
+        selection.ownerId &&
+        ((current && !detail.acceptancePending) ||
+          (detail.caseCode === "ACCEPTANCE_PENDING" &&
+            detail.allowedActions.includes("continueAcceptance")))
+      ) {
+        items.push(
+          action(
+            detail.acceptancePending
+              ? "Продолжить принятие"
+              : "Принять заявку" + requestDate,
+            CONVERSATION.THERAPY_REQUEST_ACCEPT,
+            props
+          )
+        )
+      }
+      if (current && detail.status === "pending" && !detail.acceptancePending) {
+        items.push(
+          action(
+            "Отклонить заявку" + requestDate,
+            CONVERSATION.THERAPY_REQUEST_REJECT,
+            props
+          )
+        )
+        items.push(
+          action(
+            "Перенаправить заявку",
+            CONVERSATION.THERAPY_REQUEST_TRANSFER,
+            props
+          )
+        )
+      }
+    } else if (
+      current &&
+      detail.status === "pending" &&
+      !detail.acceptancePending
+    ) {
+      items.push(
+        action(
+          "Перенаправить заявку",
+          CONVERSATION.THERAPY_REQUEST_TRANSFER,
+          props
+        )
+      )
+      items.push(
+        action("Редактировать заявку", CONVERSATION.THERAPY_REQUEST_EDIT, props)
+      )
+      if (roles.includes(ROLES.ADMIN))
+        items.push(
+          action(
+            "Удалить заявку" +
+              (Number.isFinite(Date.parse(detail.createdAt))
+                ? " от " + getLocalDateString(detail.createdAt)
+                : ""),
+            CONVERSATION.THERAPY_REQUEST_DELETE,
+            props
+          )
+        )
+    }
+  } else if (detail.user) {
+    lines.push(
+      getTextOfData("", {
+        Имя: snippet(detail.user.name, 160),
+        Запрос: snippet(detail.therapyRequest?.descr),
+        Описание: snippet(detail.descr),
+        "Сессии в карточке":
+          detail.caseCode === undefined ? detail.sessions.length : undefined,
+        "Часы курса":
+          detail.caseCode === undefined
+            ? Number(
+                (
+                  detail.sessions.reduce(
+                    (total, session) =>
+                      total +
+                      (Number.isFinite(session.duration)
+                        ? session.duration
+                        : 0),
+                    0
+                  ) / 60
+                ).toFixed(2)
+              )
+            : undefined,
+      }),
+      getTextOfContactsData(detail.user.contacts?.slice(0, 8) ?? [])
+    )
+    const client = {
+      user: { _id: detail.user._id, name: detail.user.name },
+      clientEntryId: selection.id,
+      ...(detail.therapyRequest && {
+        therapyRequest: { _id: detail.therapyRequest._id },
+      }),
+    } as ClientDto & { clientEntryId: string }
+    if (detail.caseCode === undefined && detail.sessions.length) {
+      // Preserve the existing session viewer. The detail supplies course membership.
+      items.push({
+        name: "Список сессий",
+        submenu: SUBMENU_TYPES.PSYCHOLOGIST_CLIENT_THERAPY_SESSIONS,
+        props: [
+          client,
+          detail.sessions.map(({ _id, dateTime }) => ({ _id, dateTime })),
+        ],
+      })
+    }
+    if (current && detail.caseCode === undefined) {
+      sessionTarget = {
+        clientId: detail.user._id,
+        clientEntryId: selection.id,
+        ...(detail.therapyRequestId && {
+          therapyRequestId: detail.therapyRequestId,
+        }),
+      }
+      items.push(
+        action("Добавить сессию", CONVERSATION.THERAPY_SESSION_ADD, [])
+      )
+      items.push(
+        action("Редактировать описание", CONVERSATION.CLIENT_EDIT, [client])
+      )
+      if (!selection.linkedId && detail.sessions.length === 0)
+        items.push(
+          action("Удалить карточку", CONVERSATION.CLIENT_DELETE, [client])
+        )
+    }
+  }
+  const { Статус: status, ...archiveFields } = courseArchiveFields(detail)
+  const comment =
+    detail.caseCode === undefined
+      ? detail.archive?.comment || undefined
+      : undefined
+  const archive = getTextOfData("", { ...archiveFields, Комментарий: comment })
+  const notice =
+    detail.caseCode !== undefined
+      ? detail.caseCode === "ACCEPTANCE_PENDING"
+        ? "Принятие не завершено. Продолжение доступно из назначенной заявки."
+        : "Требуется проверка администратором."
+      : detail.resumeTransition?.action === "archive"
+      ? "Архивирование не завершено. Откройте карточку заново или обратитесь к администратору."
+      : ""
+  return {
+    text: [
+      [...lines, getTextOfData("", { Статус: status })]
+        .filter(Boolean)
+        .join("\n"),
+      archive,
+      ReplyMarkup.escapeForParseModeV2(notice),
+    ]
+      .filter(Boolean)
+      .join(ReplyMarkup.doubleNewLine),
+    retainedContent: comment
+      ? getTextOfData("_id" in detail ? "Заявка" : "Карточка клиента", {
+          Статус: status,
+          ...archiveFields,
+        })
+      : (true as const),
+    transition,
+    sessionTarget,
+    historyCount:
+      detail.caseCode === undefined ? detail.history?.length ?? 0 : 0,
+    history:
+      includeHistory && detail.caseCode === undefined
+        ? (detail.history ?? []).map((event, i) => {
+            const action =
+              event.action === "archive" ? "В архив" : "Восстановление"
+            const date = Number.isFinite(Date.parse(event.at))
+              ? getLocalDateString(event.at)
+              : ""
+            return {
+              label: [action, date, i + 1].filter(Boolean).join(" · "),
+              text: getTextOfData("", {
+                Действие: action,
+                Дата: date || undefined,
+                Комментарий: event.comment || undefined,
+              }),
+              retainedContent: event.comment
+                ? getTextOfData("Событие архива", {
+                    Действие: action,
+                    Дата: date || undefined,
+                  })
+                : (true as const),
+            }
+          })
+        : [],
+    items,
+  }
+}
+
+export async function lastSessionDefaults(
+  ctx: MyContext,
+  clientId: string
+): Promise<SessionFormDefaults | null> {
+  const sessions = await getTherapySessions(ctx, currentUserAlias, clientId)
+  const owner = idOrNull(ctx.session.psychologist?._id)
+  const person = idOrNull(clientId)
+  let latest: TherapySessionDto | undefined
+  for (const session of sessions) {
+    if (
+      idOrNull(session.psychologist?._id) === owner &&
+      idOrNull(session.client?._id) === person &&
+      Number.isFinite(Date.parse(session.createdAt)) &&
+      (!latest || Date.parse(session.createdAt) > Date.parse(latest.createdAt))
+    )
+      latest = session
+  }
+  return latest?.price
+    ? { duration: latest.duration, price: latest.price }
+    : null
+}

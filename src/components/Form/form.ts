@@ -1,3 +1,4 @@
+import { ACTION_BUTTON_TEXTS } from "@/common/enums/actionButtonTexts"
 import { MyContext } from "@/common/types/myContext"
 import { PrimitiveValues } from "@/common/types/primitiveValues"
 import { getLocalDateString } from "@/common/utils/getLocalDateString"
@@ -74,7 +75,7 @@ export class Form<T extends readonly FormInputProps[]> {
                 text = `${
                   this.nextInput.alias || this.nextInput.name
                 } ${text}`.toLowerCase()
-              } else {
+              } else if (text === ACTION_BUTTON_TEXTS.NEXT) {
                 text = "Завершить"
               }
               break
@@ -166,6 +167,10 @@ export class Form<T extends readonly FormInputProps[]> {
     return this.inputs[this.inputIndex - 1]
   }
 
+  get currentContext() {
+    return this.ctx
+  }
+
   async requestData() {
     return this.requestInputs()
   }
@@ -212,9 +217,8 @@ export class Form<T extends readonly FormInputProps[]> {
             await buttonAction.callback(this.conversation, this.ctx)
           }
         } else {
-          if ("onTextMessage" in this.input) {
+          if ("onTextMessage" in this.input)
             await this.input.onTextMessage?.(this.ctx)
-          }
           await this.saveToResult(useInput || this.input.default || "")
         }
 

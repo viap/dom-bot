@@ -4,4 +4,13 @@ import { Context, SessionFlavor } from "grammy"
 
 export type MyContext = Context &
   SessionFlavor<SessionData> &
-  ConversationFlavor
+  ConversationFlavor & {
+    manualClientAttempt?: (
+      operationId: string,
+      attemptId?: string
+    ) => Promise<string | undefined>
+    closeTrackedCourseDetail?: (
+      messageId: number,
+      retainedContent?: true | string
+    ) => Promise<void>
+  }

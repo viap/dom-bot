@@ -12,6 +12,10 @@ export type MenuBlockItemsProps = {
   content?: string | ((...props: Array<unknown>) => string)
   items?: Array<MenuBlockItemsProps>
   options?: Partial<MenuBlockOptions>
+  searchText?: string
+  privateContent?: boolean
+  singleMessage?: boolean
+  retainedContent?: true | string
 
   submenuPreloaded?: boolean
   submenu?: SUBMENU_TYPES

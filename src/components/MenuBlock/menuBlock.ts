@@ -20,18 +20,9 @@ import { ConversationResult } from "@/conversations/types/conversationResult"
 import { defaultRoles } from "./consts/defaultRoles"
 import { MENU_ITEM_TYPES } from "./enums/menuItemTypes"
 import { SUBMENU_TYPES } from "./enums/submenuTypes"
-import {
-  // getClientMenuItem,
-  loadClientsMenuItems,
-} from "./submenus/getClientsMenuItems"
-import {
-  // getPsychologistTherapyRequestMenuItem,
-  loadPsychologistTherapyRequestsMenuItems,
-} from "./submenus/getPsychologistTherapyRequestsMenuItems"
-import {
-  // getTherapyRequestMenuItem,
-  loadTherapyRequestsMenuItems,
-} from "./submenus/getTherapyRequestsMenuItems"
+import { trackCourseDetailMessage } from "@/common/utils/closeCourseDetailMessage"
+import { loadCourseMenu } from "./submenus/browseCourseQueue"
+import { isCourseQueue } from "./submenus/courseQueue"
 import {
   // getTherapySessionMenuItem,
   loadTherapySessionsMenuItems,
@@ -107,6 +98,7 @@ export default class MenuBlock {
   private menu: MenuBlockItemsProps
 
   private options: MenuBlockOptions = defaultMenuOptions
+  private visibleItems: { text: string; key: string }[] = []
 
   private itemsParams: MenuBlockItemsParams = {
     filter: defaultItemsParams.filter,
@@ -152,12 +144,12 @@ export default class MenuBlock {
       : this.options
   }
 
-  private get navigationKeyboard(): Keyboard {
-    const topButtonsKeyboard = new Keyboard()
+  private navigationKeyboard(includeRoot = false): Keyboard {
+    const topButtonsKeyboard = new Keyboard([])
 
     if (
       this.currentOptions.withNavigationButtons &&
-      this.current.name !== this.menu.name
+      (includeRoot || this.current !== this.menu)
     ) {
       topButtonsKeyboard.row(
         { text: ACTION_BUTTON_TEXTS.BACK },
@@ -169,7 +161,7 @@ export default class MenuBlock {
   }
 
   private get filterKeyboard(): Keyboard {
-    const filterKeyboard = new Keyboard()
+    const filterKeyboard = new Keyboard([])
 
     if (this.currentOptions.withSearch && this.itemsParams.filter) {
       filterKeyboard.row({ text: ACTION_BUTTON_TEXTS.SEARCH_CLEAN })
@@ -192,11 +184,9 @@ export default class MenuBlock {
       bottomButtonsKeyboard.add(getNextButtonText(this.itemsParams))
     }
 
-    if (bottomButtonsKeyboard.keyboard.length) {
-      bottomButtonsKeyboard.row()
-    }
-
-    return bottomButtonsKeyboard
+    return new Keyboard(
+      bottomButtonsKeyboard.keyboard.filter((row) => row.length)
+    )
   }
 
   private setDefaultItemsParams() {
@@ -245,6 +235,7 @@ export default class MenuBlock {
     switch (text) {
       case ACTION_BUTTON_TEXTS.SEARCH_CLEAN:
         this.itemsParams.filter = ""
+        this.itemsParams.pageNumber = 0
         break
       case getNextButtonText(this.itemsParams):
         this.nextPage()
@@ -273,16 +264,30 @@ export default class MenuBlock {
       PropType<MenuBlockItemsProps, "props">
     ] = [this.ctx, parent, parent.props || []]
 
-    switch (parent.submenu) {
+    const submenu = parent.submenu
+    if (
+      isCourseQueue(submenu) ||
+      submenu === SUBMENU_TYPES.COURSE_CARD ||
+      submenu === SUBMENU_TYPES.COURSE_HISTORY ||
+      submenu === SUBMENU_TYPES.COURSE_HISTORY_EVENT ||
+      submenu === SUBMENU_TYPES.COURSE_SESSIONS ||
+      submenu === SUBMENU_TYPES.COURSE_SESSION
+    ) {
+      const course = await loadCourseMenu(
+        this.conversation,
+        this.ctx,
+        parent,
+        submenu
+      )
+      items = course.items
+      parent.content = course.content
+      parent.retainedContent = course.retainedContent
+    }
+
+    switch (submenu) {
       case SUBMENU_TYPES.ALL_USERS:
         items = await safeExternal(this.conversation, async () => {
           return await loadUsersMenuItems(...props)
-        })
-        break
-
-      case SUBMENU_TYPES.PSYCHOLOGIST_CLIENTS:
-        items = await safeExternal(this.conversation, async () => {
-          return await loadClientsMenuItems(...props)
         })
         break
 
@@ -291,19 +296,6 @@ export default class MenuBlock {
           return await loadTherapySessionsMenuItems(...props)
         })
         break
-
-      case SUBMENU_TYPES.ALL_THERAPY_REQUESTS:
-        items = await safeExternal(this.conversation, async () => {
-          return await loadTherapyRequestsMenuItems(...props)
-        })
-        break
-
-      case SUBMENU_TYPES.PSYCHOLOGIST_THERAPY_REQUESTS:
-        items = await safeExternal(this.conversation, async () => {
-          return await loadPsychologistTherapyRequestsMenuItems(...props)
-        })
-
-        break
     }
 
     const sessionUser = this.ctx.session.user
@@ -311,7 +303,8 @@ export default class MenuBlock {
 
     parent.items = items.map((item) => {
       const filteredItems = MenuBlock.getPreparedMenu(
-        MenuBlock.getMenuFilteredByRoles(item, userRoles)
+        MenuBlock.getMenuFilteredByRoles(item, userRoles),
+        parent
       )
 
       return filteredItems
@@ -335,13 +328,18 @@ export default class MenuBlock {
       ? `🔎 по "${this.itemsParams.filter}"`
       : "🔍"
 
-    const searchText = item.options?.withSearch ? `, ${filterValue}` : ""
+    const searchText = item.options?.withSearch
+      ? (item.name ? ", " : "") + filterValue
+      : ""
 
-    const itemContent = [
-      ReplyMarkup.escapeForParseModeV2(
-        `${toFirstCapitalLetter(item.name)}${searchText}:`
-      ),
-    ]
+    const itemContent =
+      item.name || searchText
+        ? [
+            ReplyMarkup.escapeForParseModeV2(
+              toFirstCapitalLetter(item.name) + searchText + ":"
+            ),
+          ]
+        : []
 
     if (item.content) {
       itemContent.push(
@@ -364,21 +362,84 @@ export default class MenuBlock {
     }
   }
 
-  async showCurrentItems() {
+  async showCurrentItems(includeRoot = false) {
     const itemContent = this.getItemContent()
-    const replyContentWithButtons =
-      itemContent.pop() || ReplyMarkup.escapeForParseModeV2(`[ ... ]`)
-
-    await this.printItemContent(itemContent)
-
-    if (this.currentItems.length) {
-      await this.ctx.reply(replyContentWithButtons, {
-        ...ReplyMarkup.keyboard(await this.getCurrentKeyboard()),
-        ...ReplyMarkup.oneTime,
-        ...ReplyMarkup.parseModeV2,
+    const keyboard = await this.getCurrentKeyboard(includeRoot)
+    if (
+      this.itemsParams.filter &&
+      !this.visibleItems.length &&
+      (includeRoot || isCourseQueue(this.current.submenu))
+    )
+      itemContent.push(
+        ReplyMarkup.escapeForParseModeV2("По этому запросу ничего не найдено.")
+      )
+    const privateContent = this.current.privateContent
+    const singleMessage =
+      this.current.singleMessage ||
+      privateContent ||
+      isCourseQueue(this.current.submenu)
+    const replyContentWithButtons = singleMessage
+      ? itemContent.join(
+          this.current.submenu === SUBMENU_TYPES.COURSE_CARD
+            ? ReplyMarkup.doubleNewLine
+            : "\n"
+        )
+      : itemContent.pop() || ReplyMarkup.escapeForParseModeV2("[ ... ]")
+    if (!singleMessage) await this.printItemContent(itemContent)
+    const message = await this.ctx.reply(replyContentWithButtons, {
+      ...ReplyMarkup.keyboard(keyboard),
+      ...ReplyMarkup.oneTime,
+      ...ReplyMarkup.parseModeV2,
+    })
+    if (privateContent) {
+      await this.conversation.external(() => {
+        trackCourseDetailMessage(
+          this.ctx,
+          message.message_id,
+          this.current.retainedContent
+        )
       })
     }
   }
+
+  private async readMenuInput() {
+    const previous = this.ctx
+    this.ctx = await this.conversation.waitFor("message:text")
+    const messageId = this.current.privateContent
+      ? await this.conversation.external(
+          () => this.ctx.session.courseDetailMessageId
+        )
+      : undefined
+    if (messageId !== undefined) {
+      await this.conversation.external(() =>
+        this.ctx.closeTrackedCourseDetail?.(
+          messageId,
+          this.current.retainedContent
+        )
+      )
+    }
+    return this.ctx.from?.id === previous.from?.id &&
+      this.ctx.chat?.id === previous.chat?.id
+      ? this.ctx.msg?.text ?? ""
+      : ""
+  }
+
+  async choose(authorize: (ctx: MyContext) => boolean) {
+    for (;;) {
+      if (!authorize(this.ctx)) return { ctx: this.ctx, action: undefined }
+      await this.showCurrentItems(true)
+      const text = await this.readMenuInput()
+      if (!authorize(this.ctx)) return { ctx: this.ctx, action: undefined }
+      if (text === ACTION_BUTTON_TEXTS.BACK)
+        return { ctx: this.ctx, action: "back" }
+      if (text === ACTION_BUTTON_TEXTS.MAIN_MENU)
+        return { ctx: this.ctx, action: "root" }
+      const key = this.getKeyByName(text)
+      if (key) return { ctx: this.ctx, action: key }
+      this.makeAction(text)
+    }
+  }
+
   async show(itemKey?: string) {
     const deepLink = await this.conversation.external(() => {
       const key = this.ctx.session.menuDeepLink?.goTo
@@ -392,7 +453,7 @@ export default class MenuBlock {
     do {
       if (this.current.conversation) {
         try {
-          await this.printItemContent()
+          if (!this.current.privateContent) await this.printItemContent()
           const botConversation = BotConversations.getByName(
             this.current.conversation
           )
@@ -402,6 +463,7 @@ export default class MenuBlock {
           }
         } catch (e) {
           this.conversation.log(BOT_ERRORS.CONVERSATION, getSafeErrorDetails(e))
+          this.selectParent()
         }
       }
 
@@ -418,13 +480,18 @@ export default class MenuBlock {
           await this.ctx.reply("❌ Ошибка загрузки. Попробуйте позже.")
         } finally {
           await this.ctx.api.deleteMessage(
-            this.ctx.chat!.id,
+            loaderMsg.chat.id,
             loaderMsg.message_id
           )
         }
       }
 
-      if (this.currentItems.length) {
+      if (
+        this.currentItems.length ||
+        this.current.singleMessage ||
+        this.current.privateContent ||
+        isCourseQueue(this.current.submenu)
+      ) {
         await this.showCurrentItems()
       } else {
         if (this.current.parent) {
@@ -441,10 +508,7 @@ export default class MenuBlock {
         this.printMenuStructure()
       }
 
-      this.ctx = await this.conversation.waitFor("message:text")
-      const text = this.ctx.msg?.text || ""
-
-      this.makeAction(text)
+      this.makeAction(await this.readMenuInput())
     } while (keepGoing)
   }
 
@@ -466,6 +530,8 @@ export default class MenuBlock {
         )}] <= ${curItem.parent ? curItem.parent.name : "*"}`
     )
 
+    if (isCourseQueue(curItem.submenu) || curItem.privateContent) return
+
     if (curItem.items?.length) {
       curItem.items.forEach((item) => {
         this.printMenuStructure(item, depth + 1)
@@ -486,6 +552,7 @@ export default class MenuBlock {
     )) as ConversationResult | undefined
 
     if (conversationResult) {
+      if (conversationResult.ctx) this.ctx = conversationResult.ctx
       // FIXME: -------------------------- Might need to be removed:start --------------------------------- //
       // if (conversationResult.current) {
       //   Object.assign(this.current, conversationResult.current)
@@ -534,7 +601,7 @@ export default class MenuBlock {
       if (conversationResult.stepsBack) {
         const item = this.getItemOnStepsBack(conversationResult.stepsBack)
         if (item) {
-          this.selectItem(item.key, true, "down")
+          this.setCurrent(item)
           return
         }
       } else if (conversationResult.goTo) {
@@ -602,7 +669,7 @@ export default class MenuBlock {
 
   getKeyByName(itemName?: string): string | undefined {
     return itemName
-      ? this.currentItems.find((item) => item.name === itemName)?.key
+      ? this.visibleItems.find((item) => item.text === itemName)?.key
       : undefined
   }
 
@@ -623,6 +690,7 @@ export default class MenuBlock {
     if (!key) {
       if (text && this.currentOptions.withSearch) {
         this.itemsParams.filter = text
+        this.itemsParams.pageNumber = 0
       }
     } else {
       this.selectItem(key)
@@ -639,7 +707,12 @@ export default class MenuBlock {
 
     const result = this.findItem(itemKey, item, resultDirection)
 
-    this.current = result ? result : this.menu
+    this.setCurrent(result ?? this.menu)
+  }
+
+  private setCurrent(item: MenuBlockItemsProps) {
+    this.current = item
+    this.visibleItems = []
 
     this.setDefaultItemsParams()
   }
@@ -656,7 +729,7 @@ export default class MenuBlock {
       this.itemsParams.pageNumber > 0 ? this.itemsParams.pageNumber - 1 : 0
   }
 
-  async getCurrentKeyboard(): Promise<Keyboard> {
+  async getCurrentKeyboard(includeRoot = false): Promise<Keyboard> {
     const availableItems = []
     for (let i = 0; i < this.currentItems.length; i++) {
       const item = this.currentItems[i]
@@ -669,7 +742,9 @@ export default class MenuBlock {
       }
 
       if (
-        item.name.toLowerCase().includes(this.itemsParams.filter.toLowerCase())
+        (item.searchText ?? item.name)
+          .toLowerCase()
+          .includes(this.itemsParams.filter.toLowerCase())
       ) {
         availableItems.push(item)
       }
@@ -677,17 +752,21 @@ export default class MenuBlock {
 
     this.updatePaginationParams(availableItems.length)
 
-    this.currentItems = availableItems.slice(
+    const visible = availableItems.slice(
       this.itemsParams.pageNumber * this.currentOptions.maxItemsOnScreen,
       this.itemsParams.pageNumber * this.currentOptions.maxItemsOnScreen +
         this.currentOptions.maxItemsOnScreen
     )
 
+    this.visibleItems = visible.map((item) => ({
+      text: item.name,
+      key: item.key,
+    }))
     const keyboard = new Keyboard(
-      this.currentItems.map((item: MenuBlockItemsProps) => [item.name])
+      this.visibleItems.map(({ text }) => [{ text }])
     ).toFlowed(this.currentOptions.columns)
 
-    return this.navigationKeyboard
+    return this.navigationKeyboard(includeRoot)
       .append(this.filterKeyboard)
       .append(keyboard)
       .append(this.paginationKeyboard)
