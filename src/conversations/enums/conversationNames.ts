@@ -11,6 +11,8 @@ export enum CONVERSATION_NAMES {
   CLIENT_ADD = "client_add",
   CLIENT_EDIT = "client_edit",
   CLIENT_DELETE = "client_delete",
+  COURSE_ARCHIVE = "course_archive",
+  COURSE_RESTORE = "course_restore",
   //THERAPY_REQUESTS
   THERAPY_REQUEST_ADD = "therapy-request_add",
   THERAPY_REQUEST_EDIT = "therapy-request_edit",

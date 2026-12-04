@@ -1,51 +1,28 @@
-import { safeExternal } from "@/common/utils/safeExternal"
-import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
-import { Conversation } from "@grammyjs/conversations"
+import { safeCourseExternal } from "@/api/common/courseOutcome"
 import { deleteTherapyRequest } from "@/api/controllerTherapyRequests/deleteTherapyRequest"
-import { TherapyRequestDto } from "@/common/dto/therapyRequest.dto"
-import { BOT_ERRORS } from "@/common/enums/botErrors"
-import { MyContext } from "@/common/types/myContext"
-import { ReplyMarkup } from "@/common/utils/replyMarkup"
-import { BotConversation } from "../types/botConversation"
+import type { TherapyRequestDto } from "@/common/dto/therapyRequest.dto"
+import {
+  reportCourseWriteFailure,
+  type CourseSubmitGuard,
+} from "@/conversations/coursePrompt"
 import { CONVERSATION_NAMES } from "../enums/conversationNames"
-import { ConversationResult } from "../types/conversationResult"
+import type { BotConversation } from "../types/botConversation"
 
 const therapyRequestDelete: BotConversation = {
-  getName() {
-    return CONVERSATION_NAMES.THERAPY_REQUEST_DELETE
-  },
-
-  getConversation(therapyRequest: TherapyRequestDto) {
-    return async (
-      conversation: Conversation<MyContext>,
-      ctx: MyContext
-    ): Promise<ConversationResult | undefined> => {
-      let result = false
-
-      try {
-        result = await safeExternal(conversation, async () => {
-          return await deleteTherapyRequest(ctx, therapyRequest._id)
-        })
-      } catch (e) {
-        conversation.log(BOT_ERRORS.REQUEST, getSafeErrorDetails(e))
-      } finally {
-        if (result === true) {
-          await ctx.reply("*Заявка удалена*", ReplyMarkup.parseModeV2)
-        } else {
-          await ctx.reply(
-            "*Заявку удалить не удалось*",
-            ReplyMarkup.parseModeV2
-          )
-        }
+  getName: () => CONVERSATION_NAMES.THERAPY_REQUEST_DELETE,
+  getConversation:
+    (therapyRequest: TherapyRequestDto, guard?: CourseSubmitGuard) =>
+    async (conversation, ctx) => {
+      if (guard && !(await guard(ctx))) return { ctx, stepsBack: 2 }
+      const outcome = await safeCourseExternal(conversation, "write", () =>
+        deleteTherapyRequest(ctx, therapyRequest._id)
+      )
+      if (outcome.kind === "success") {
+        await ctx.reply("Заявка удалена.")
+        return { stepsBack: 2 }
       }
-
-      return result
-        ? {
-            stepsBack: 2,
-          }
-        : undefined
-    }
-  },
+      await reportCourseWriteFailure(ctx, outcome, "Не удалось удалить заявку.")
+    },
 }
 
 export default therapyRequestDelete

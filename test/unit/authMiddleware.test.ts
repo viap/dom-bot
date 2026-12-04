@@ -12,10 +12,7 @@ import { MyContext } from "@/common/types/myContext"
 import { makePsychologist, makeUser } from "../helpers/fixtures"
 import { withMockedApiClient } from "../helpers/apiClientMock"
 import { AxiosError, InternalAxiosRequestConfig } from "axios"
-import {
-  installTelegramApiRecorder,
-  messageUpdate,
-} from "../helpers/telegram"
+import { installTelegramApiRecorder, messageUpdate } from "../helpers/telegram"
 
 const botConfig: BotConfig<MyContext> = {
   botInfo: {
@@ -124,10 +121,6 @@ describe("current authentication and role alignment", () => {
         assert.equal(authorization, `Bearer ${freshToken}`)
         return { status: 200, data: [] }
       }
-      if (url.pathname === "/therapy-sessions/psychologist/me") {
-        assert.equal(authorization, `Bearer ${freshToken}`)
-        return { status: 200, data: [] }
-      }
       throw new Error(`Unexpected API request: ${url.pathname}`)
     })
 
@@ -162,7 +155,7 @@ describe("current authentication and role alignment", () => {
       )
       assert.equal(
         mock.calls.some((call) =>
-          call.url?.endsWith("/therapy-sessions/psychologist/me")
+          call.url?.endsWith("/psychologists/me/clients")
         ),
         true
       )
@@ -234,7 +227,9 @@ describe("current authentication and role alignment", () => {
       assert.equal(
         telegram
           .byMethod("sendMessage")
-          .some((call) => String(call.payload.text).includes("Психологический центр")),
+          .some((call) =>
+            String(call.payload.text).includes("Психологический центр")
+          ),
         true
       )
       assert.equal(
@@ -298,7 +293,10 @@ describe("current authentication and role alignment", () => {
       assert.equal(loginCount, 1)
       assert.equal(userReadCount, 2)
       assert.equal(storage.read("101/201")?.token, oldToken)
-      assert.equal(telegram.byMethod("sendMessage")[0].payload.text, BOT_TEXTS.UNAVAILABLE)
+      assert.equal(
+        telegram.byMethod("sendMessage")[0].payload.text,
+        BOT_TEXTS.UNAVAILABLE
+      )
     } finally {
       mock.restore()
     }
@@ -463,7 +461,10 @@ describe("current authentication and role alignment", () => {
       } finally {
         console.error = originalError
       }
-      assert.equal(telegram.byMethod("sendMessage")[0].payload.text, BOT_TEXTS.UNAVAILABLE)
+      assert.equal(
+        telegram.byMethod("sendMessage")[0].payload.text,
+        BOT_TEXTS.UNAVAILABLE
+      )
       assert.equal(storage.read("101/201")?.token, oldToken)
 
       await bot.handleUpdate(messageUpdate("/menu", { updateId: 2 }))
@@ -514,7 +515,10 @@ describe("current authentication and role alignment", () => {
       await bot.handleUpdate(messageUpdate("/start"))
 
       assert.equal(storage.read("101/201")?.psychologist?._id, psychologist._id)
-      assert.equal(telegram.byMethod("sendMessage")[0].payload.text, BOT_TEXTS.WELCOME)
+      assert.equal(
+        telegram.byMethod("sendMessage")[0].payload.text,
+        BOT_TEXTS.WELCOME
+      )
     } finally {
       mock.restore()
     }
@@ -553,7 +557,10 @@ describe("current authentication and role alignment", () => {
         console.error = originalError
       }
 
-      assert.equal(telegram.byMethod("sendMessage")[0].payload.text, BOT_TEXTS.UNAVAILABLE)
+      assert.equal(
+        telegram.byMethod("sendMessage")[0].payload.text,
+        BOT_TEXTS.UNAVAILABLE
+      )
       assert.equal(storage.read("101/201")?.token, token)
       assert.equal(storage.read("101/201")?.user?._id, user._id)
       assert.equal(storage.read("101/201")?.psychologist, undefined)
@@ -607,7 +614,10 @@ describe("current authentication and role alignment", () => {
         console.error = originalError
       }
 
-      assert.equal(telegram.byMethod("sendMessage")[0].payload.text, BOT_TEXTS.UNAVAILABLE)
+      assert.equal(
+        telegram.byMethod("sendMessage")[0].payload.text,
+        BOT_TEXTS.UNAVAILABLE
+      )
       assert.equal(storage.read("101/201")?.token, previousToken)
       assert.equal(storage.read("101/201")?.user?._id, previousUser._id)
     } finally {

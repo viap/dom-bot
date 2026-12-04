@@ -1,3 +1,4 @@
+import { logPath, shouldLogBody } from "@/api/common/apiLogPolicy"
 import axios, { AxiosInstance, AxiosRequestConfig } from "axios"
 
 interface RequestConfigWithMeta extends AxiosRequestConfig {
@@ -6,12 +7,8 @@ interface RequestConfigWithMeta extends AxiosRequestConfig {
 
 const apiClient: AxiosInstance = axios.create()
 const SILENT_DEV_PATHS = new Set(["/application-messages/claim"])
-const PRIVATE_BODY_PATH_PREFIXES = [
-  "/application-messages/",
-  "/telegram-contact/",
-]
-
 const SECRET_KEYS = new Set([
+  "comment",
   "password",
   "auth_token",
   "token",
@@ -47,30 +44,21 @@ export function shouldLogDevRequest(url?: string): boolean {
   }
 }
 
-export function shouldLogBody(url?: string): boolean {
-  if (!url) return true
-  try {
-    const path = new URL(url, "http://local").pathname
-    return !PRIVATE_BODY_PATH_PREFIXES.some((prefix) => path.startsWith(prefix))
-  } catch {
-    return false
-  }
-}
-
 apiClient.interceptors.request.use((config) => {
   const isDebug = process.env.API_DEBUG === "true"
   const isDev = process.env.NODE_ENV === "dev"
 
   if (isDebug) {
     ;(config as RequestConfigWithMeta).metadata = { startTime: Date.now() }
-    const safeHeaders = { ...config.headers, Authorization: "Bearer ***" }
-    console.debug(`[API DEBUG] → ${config.method?.toUpperCase()} ${config.url}`)
-    console.debug("[API DEBUG] Headers:", safeHeaders)
-    if (config.params) console.debug("[API DEBUG] Params:", config.params)
+    console.debug(
+      `[API DEBUG] → ${config.method?.toUpperCase()} ${logPath(config.url)}`
+    )
+    if (config.params && shouldLogBody(config.url))
+      console.debug("[API DEBUG] Params:", redactSecrets(config.params))
     if (config.data && shouldLogBody(config.url))
       console.debug("[API DEBUG] Body:", redactSecrets(config.data))
   } else if (isDev && shouldLogDevRequest(config.url)) {
-    console.info(`[API] ${config.method?.toUpperCase()} ${config.url}`)
+    console.info(`[API] ${config.method?.toUpperCase()} ${logPath(config.url)}`)
     if (config.data && shouldLogBody(config.url))
       console.info("[API] Body:", redactSecrets(config.data))
   }
@@ -88,13 +76,18 @@ apiClient.interceptors.response.use(
         ?.startTime
       const duration = startTime ? Date.now() - startTime : 0
       console.debug(
-        `[API DEBUG] ← ${response.status} ${response.config.url} (${duration}ms)`
+        `[API DEBUG] ← ${response.status} ${logPath(
+          response.config.url
+        )} (${duration}ms)`
       )
       if (shouldLogBody(response.config.url)) {
-        console.debug("[API DEBUG] Response data:", redactSecrets(response.data))
+        console.debug(
+          "[API DEBUG] Response data:",
+          redactSecrets(response.data)
+        )
       }
     } else if (isDev && shouldLogDevRequest(response.config.url)) {
-      console.info(`[API] ${response.status} ${response.config.url}`)
+      console.info(`[API] ${response.status} ${logPath(response.config.url)}`)
     }
 
     return response
@@ -108,7 +101,9 @@ apiClient.interceptors.response.use(
         ?.startTime
       const duration = startTime ? Date.now() - startTime : 0
       console.debug(
-        `[API DEBUG] ✗ ${error.response?.status} ${error.config?.url} (${duration}ms)`
+        `[API DEBUG] ✗ ${error.response?.status} ${logPath(
+          error.config?.url
+        )} (${duration}ms)`
       )
       if (shouldLogBody(error.config?.url)) {
         console.debug(
@@ -118,8 +113,7 @@ apiClient.interceptors.response.use(
       }
     } else if (isDev) {
       console.error(
-        `[API] Error ${error.response?.status} ${error.config?.url}:`,
-        error.message
+        `[API] Error ${error.response?.status} ${logPath(error.config?.url)}`
       )
     }
 

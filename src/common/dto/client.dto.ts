@@ -4,5 +4,11 @@ import { UserDto } from "./user.dto"
 export type ClientDto = {
   user: UserDto
   descr: string
-  therapyRequest?: TherapyRequestDto
+  therapyRequest?:
+    | (Omit<TherapyRequestDto, "psychologist" | "user"> & {
+        psychologist?: string | null
+        user?: string | null
+        clientEntryId?: string | null
+      })
+    | null
 }

@@ -1,12 +1,13 @@
-import { PriceDto } from "@/common/dto/price.dto"
+import type { SessionAmount } from "@/common/dto/course.dto"
 
 export type AddTherapySessionDto = {
-  dateTime: number
+  dateTime?: number
+  clientEntryId?: string
   psychologist: string
   client: string
   therapyRequest?: string
   duration: number
-  price: PriceDto
-  commission?: PriceDto
+  price: SessionAmount
+  commission?: SessionAmount
   descr?: string
 }

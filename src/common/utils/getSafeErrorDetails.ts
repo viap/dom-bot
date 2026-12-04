@@ -1,3 +1,4 @@
+import { logPath, shouldLogBody } from "@/api/common/apiLogPolicy"
 import { isAxiosError } from "axios"
 import { GrammyError } from "grammy"
 
@@ -13,9 +14,11 @@ export function getSafeErrorDetails(error: unknown): {
 } {
   if (isAxiosError(error)) {
     return {
-      message: stripBotToken(error.message),
+      message: shouldLogBody(error.config?.url)
+        ? stripBotToken(error.message)
+        : "Request failed",
       status: error.response?.status,
-      url: error.config?.url,
+      url: logPath(error.config?.url),
     }
   }
 

@@ -14,6 +14,7 @@ import userToPsychologist from "./users/toPsychologist"
 import clientAdd from "./clients/add"
 import clientDelete from "./clients/delete"
 import clientEdit from "./clients/edit"
+import { courseArchiveDialog, courseRestoreDialog } from "./courseTransition"
 //THERAPY_REQUESTS
 import therapyRequestAccept from "./therapyRequests/accept"
 import therapyRequestAdd from "./therapyRequests/add"
@@ -55,6 +56,8 @@ export const BotConversations = {
       clientAdd,
       clientEdit,
       clientDelete,
+      courseArchiveDialog,
+      courseRestoreDialog,
 
       therapyRequestAdd,
       therapyRequestAccept,

@@ -1,3 +1,4 @@
+import { shouldLogBody } from "@/api/common/apiLogPolicy"
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import { redactSecrets, shouldLogDevRequest } from "./apiClient"
@@ -36,5 +37,23 @@ describe("shouldLogDevRequest", () => {
       true
     )
     assert.equal(shouldLogDevRequest(undefined), true)
+  })
+})
+
+describe("course payload logging policy", () => {
+  it("covers all course list, detail, mutation and session paths", () => {
+    for (const path of [
+      "/psychologists",
+      "/psychologists/me",
+      "/psychologists/me/clients",
+      "/psychologists/me/clients/abc/archive",
+      "/therapy-requests?status=archived",
+      "/therapy-requests/abc",
+      "/therapy-requests/abc/restore",
+      "/therapy-sessions/me",
+    ]) {
+      assert.equal(shouldLogBody(path), false, path)
+    }
+    assert.equal(shouldLogBody("/unrelated"), true)
   })
 })

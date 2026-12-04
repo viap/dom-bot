@@ -10,17 +10,22 @@ import { ReplyMarkup } from "@/common/utils/replyMarkup"
 import { BotConversation } from "../types/botConversation"
 import { CONVERSATION_NAMES } from "../enums/conversationNames"
 import { ConversationResult } from "../types/conversationResult"
+import type { CourseSubmitGuard } from "@/conversations/coursePrompt"
 
 const therapySessionDelete: BotConversation = {
   getName() {
     return CONVERSATION_NAMES.THERAPY_SESSION_DELETE
   },
 
-  getConversation(session: TherapySessionDto) {
+  getConversation(
+    session: Pick<TherapySessionDto, "_id" | "createdAt">,
+    guard?: CourseSubmitGuard
+  ) {
     return async (
       conversation: Conversation<MyContext>,
       ctx: MyContext
     ): Promise<ConversationResult | undefined> => {
+      if (guard && !(await guard(ctx))) return { ctx, stepsBack: 2 }
       let result = false
 
       try {
@@ -49,7 +54,7 @@ const therapySessionDelete: BotConversation = {
 
       return result
         ? {
-            stepsBack: 4,
+            stepsBack: guard ? 2 : 4,
           }
         : undefined
     }

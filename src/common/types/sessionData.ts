@@ -28,7 +28,40 @@ export type ApplicationMessagingState = {
   threadAvailabilityCheckedAt?: number
 }
 
+// Confirmed in a private chat and saved before its first HTTP submission.
+export type ManualClientForm = {
+  fingerprint: string
+  userId: string
+  psychologistId: string
+  name: string
+  descr?: string
+  operationId: string
+  submission?:
+    | "draft"
+    | "rateLimited"
+    | "uncertain"
+    | "pending"
+    | "openingBusy"
+    | "reviewRequired"
+  lastAttemptId?: string
+  // Stored by earlier conversation versions.
+  draft?: boolean
+  refreshOnly?: boolean
+  read?: { requestId: string; action?: "archive" | "restore" }
+}
+
+export type CourseDetailCleanup = { messageId: number; attempts: number } & (
+  | { status: "retry"; retryAt: number }
+  | { status: "restricted" | "exhausted" }
+)
+
 export type SessionData = {
+  manualClientForm?: ManualClientForm
+  // Write-ahead marker stored separately from the per-chat conversation.
+  manualClientAttempt?: { operationId: string; attemptId: string }
+  courseDetailMessageId?: number
+  courseDetailRetainedContent?: true | string
+  courseDetailCleanup?: CourseDetailCleanup[]
   token?: string
   hasTermsAgreement: boolean
   selectedQuiz?: mongoose.Types.ObjectId

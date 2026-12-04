@@ -58,6 +58,13 @@ const menuItemsList: Array<
     props: [{ accepted: true }],
   },
   {
+    key: MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ARCHIVE,
+    name: "Архив",
+    submenu: SUBMENU_TYPES.ALL_THERAPY_REQUESTS,
+    options: { columns: 2, withSearch: true },
+    props: [{ status: "archived" }],
+  },
+  {
     key: MENU_ITEM_TYPES.CLIENTS,
     name: "Мои клиенты",
   },
@@ -66,6 +73,13 @@ const menuItemsList: Array<
     name: "Список клиентов",
     submenu: SUBMENU_TYPES.PSYCHOLOGIST_CLIENTS,
     options: { columns: 2, withSearch: true },
+  },
+  {
+    key: MENU_ITEM_TYPES.CLIENTS_ARCHIVE,
+    name: "Архив",
+    submenu: SUBMENU_TYPES.PSYCHOLOGIST_CLIENTS,
+    options: { columns: 2, withSearch: true },
+    props: [{ status: "archived" }],
   },
   {
     key: MENU_ITEM_TYPES.CLIENTS_ADD,
@@ -91,6 +105,13 @@ const menuItemsList: Array<
     options: { columns: 2, withSearch: true },
     // submenuPreload: true,
     props: [{ accepted: true }],
+  },
+  {
+    key: MENU_ITEM_TYPES.THERAPY_REQUESTS_ARCHIVE,
+    name: "Архив",
+    submenu: SUBMENU_TYPES.PSYCHOLOGIST_THERAPY_REQUESTS,
+    options: { columns: 2, withSearch: true },
+    props: [{ status: "archived" }],
   },
   {
     key: MENU_ITEM_TYPES.THERAPY_REQUESTS_SEND,

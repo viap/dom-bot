@@ -39,7 +39,8 @@ export function messageUpdate(
     chat?: Record<string, unknown>
   } = {}
 ): Update {
-  const from = overrides.from === undefined ? makeTelegramUser() : overrides.from
+  const from =
+    overrides.from === undefined ? makeTelegramUser() : overrides.from
   const chat = overrides.chat === undefined ? makePrivateChat() : overrides.chat
   const message = {
     message_id: overrides.updateId || 1,
@@ -65,12 +66,14 @@ export function messageUpdate(
 export function callbackUpdate(
   data: string,
   overrides: {
+    messageId?: number
     updateId?: number
     from?: Record<string, unknown>
     chat?: Record<string, unknown>
   } = {}
 ): Update {
-  const from = overrides.from === undefined ? makeTelegramUser() : overrides.from
+  const from =
+    overrides.from === undefined ? makeTelegramUser() : overrides.from
   const chat = overrides.chat === undefined ? makePrivateChat() : overrides.chat
 
   return {
@@ -81,7 +84,7 @@ export function callbackUpdate(
       chat_instance: "chat-instance",
       data,
       message: {
-        message_id: 1,
+        message_id: overrides.messageId ?? 1,
         date: 1780000000,
         chat,
       },
@@ -93,14 +96,12 @@ export function installTelegramApiRecorder(
   bot: Bot<MyContext>,
   options: {
     fail?: (call: TelegramApiCall) => Error | undefined
+    initialMessageId?: number
   } = {}
 ) {
   const calls: Array<TelegramApiCall> = []
-  const transformer: Transformer<RawApi> = async (
-    _prev,
-    method,
-    payload
-  ) => {
+  let nextMessageId = options.initialMessageId ?? 1000
+  const transformer: Transformer<RawApi> = async (_prev, method, payload) => {
     const recordPayload = payload as Record<string, unknown>
     const call = { method, payload: recordPayload }
     calls.push(call)
@@ -110,9 +111,10 @@ export function installTelegramApiRecorder(
       throw error
     }
 
+    if (method === "sendMessage") nextMessageId++
     return {
       ok: true,
-      result: getTelegramResult(method, recordPayload),
+      result: getTelegramResult(method, recordPayload, nextMessageId),
     } as never
   }
 
@@ -126,11 +128,92 @@ export function installTelegramApiRecorder(
   }
 }
 
-function getTelegramResult(method: string, payload: Record<string, unknown>) {
+const navigation = ["Назад", "Основное меню", "Очистить поиск"]
+
+export function recordedReplyScreen(
+  messages: TelegramApiCall[],
+  id = 1000 + messages.length
+) {
+  const payload = messages[id - 1001]?.payload
+  const keyboard =
+    (
+      payload?.reply_markup as {
+        keyboard?: (string | { text: string })[][]
+      }
+    )?.keyboard?.map((row) =>
+      row.map((button) =>
+        typeof button === "string" ? { text: button } : button
+      )
+    ) ?? []
+  const buttons = keyboard.flat()
+  const items = buttons.filter(
+    ({ text }) => !navigation.includes(text) && !/^<|>$/.test(text)
+  )
+  return {
+    id,
+    keyboard,
+    items,
+    buttons: [...items, ...buttons.filter((button) => !items.includes(button))],
+    rawText: String(payload?.text),
+    text: String(payload?.text)
+      .replace(/(?<!\\)\*/g, "")
+      .replace(/\\([_.*[\]()~`>#+\-=|{}!\\])/g, "$1"),
+  }
+}
+
+const actionText: Record<string, RegExp> = {
+  back: /^Назад$/,
+  root: /^Основное меню$/,
+  next: />$/,
+  previous: /^</,
+  archive: /^(В архив|Закрыть до принятия)$/,
+  restore: /^Восстановить$/,
+  history: /^История архива$/,
+  skip: /^Пропустить$/,
+  finish: /^Завершить$/,
+  separate: /^Отдельный курс$/,
+  confirm: /^Подтвердить$/,
+  confirmTransition: /^Подтвердить$/,
+  create: /^Создать карточку$/,
+  repeat: /^(Повторить .+|Отправить ту же форму)$/,
+  resume: /^Продолжить принятие$/,
+}
+
+export function courseReplyButton(
+  screen: ReturnType<typeof recordedReplyScreen>,
+  action: string
+) {
+  const position = /^(row|action|session|entry|event)(\d+)$/.exec(action)
+  const items =
+    position?.[1] === "action"
+      ? screen.items.filter(
+          ({ text }) =>
+            ![actionText.archive, actionText.restore, actionText.history].some(
+              (match) => match.test(text)
+            )
+        )
+      : screen.items
+  const button = position
+    ? items[Number(position[2])]
+    : screen.buttons.find(({ text }) => actionText[action]?.test(text))
+  if (!button)
+    throw new Error(
+      `Missing reply button "${action}" on ${screen.text} (${screen.buttons
+        .map(({ text }) => text)
+        .join(", ")})`
+    )
+  return button.text
+}
+
+function getTelegramResult(
+  method: string,
+  payload: Record<string, unknown>,
+  messageId: number
+) {
   switch (method) {
     case "sendMessage":
       return {
-        message_id: 1000,
+        message_id: messageId,
         date: 1780000000,
         chat: { id: payload.chat_id, type: "private" },
         text: payload.text,

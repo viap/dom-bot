@@ -32,7 +32,6 @@ import {
   makeFakeConversation,
 } from "../helpers/fakeConversation"
 import {
-  makeClient,
   makePsychologist,
   makeTherapySession,
   makeUser,
@@ -69,48 +68,61 @@ const therapySessionFormAnswers = [
   "100",
 ]
 
+function makeSavedSession(overrides: Partial<TherapySessionDto>) {
+  return {
+    ...makeTherapySession(overrides),
+    _id: "1".repeat(24),
+    client: "2".repeat(24),
+    psychologist: "3".repeat(24),
+    clientEntryId: "4".repeat(24),
+  }
+}
+
 async function runTherapySessionAdd({
   response,
   answers = therapySessionFormAnswers,
-  sessions = [],
+  personHours = 0,
   failedReplyText,
 }: {
   response: unknown
   answers?: Array<string>
-  sessions?: Array<TherapySessionDto>
+  personHours?: number
   failedReplyText?: string
 }) {
   // Date inputs require DatePicker's global bot instance.
   await createTestBot()
   const mock = withMockedApiClient(() => {
     if (response instanceof Error) throw response
-    return { status: 200, data: response }
+    return { status: 201, data: response }
   })
   const conversation = makeFakeConversation({ answers })
+  Object.assign(conversation.session, { token: "auth-token" })
   const ctx = makeContext({ session: { token: "auth-token" } })
   const typedCtx = ctx as never as {
     replies: Array<FakeReply>
-    reply: (text: string, options?: unknown) => Promise<unknown>
   }
-  const originalReply = typedCtx.reply.bind(ctx)
 
   if (failedReplyText) {
-    typedCtx.reply = async (text: string, options?: unknown) => {
-      if (text === failedReplyText) {
-        throw new Error("Telegram unavailable")
+    const waitFor = conversation.waitFor
+    conversation.waitFor = async (filter) => {
+      const current = await waitFor(filter)
+      const reply = current.reply.bind(current)
+      current.reply = (text, options, signal) => {
+        if (text === failedReplyText) throw new Error("Telegram unavailable")
+        return reply(text, options, signal)
       }
-
-      return originalReply(text, options)
+      return current
     }
   }
 
   let result: unknown
 
   try {
-    result = await therapySessionAdd.getConversation(makeClient(), sessions)(
-      conversation as never,
-      ctx
-    )
+    result = await therapySessionAdd.getConversation(
+      { clientId: "2".repeat(24), clientEntryId: "4".repeat(24) },
+      null,
+      async () => personHours
+    )(conversation as never, ctx)
   } finally {
     mock.restore()
   }
@@ -119,7 +131,7 @@ async function runTherapySessionAdd({
     result,
     calls: mock.calls,
     logs: conversation.logs,
-    replies: typedCtx.replies,
+    replies: [...typedCtx.replies, ...conversation.replies],
   }
 }
 
@@ -127,8 +139,11 @@ function assertFailedSessionCreation(
   result: unknown,
   replies: Array<FakeReply>
 ) {
-  assert.equal(result, undefined)
-  assert.equal(replies.at(-1)?.text, "*Не удалось добавить сессию*")
+  assert.ok(result && typeof result === "object" && "ctx" in result)
+  assert.equal(
+    replies.at(-1)?.text,
+    "Добавление сессии не подтверждено. Проверьте историю сессий в этой карточке."
+  )
   assert.equal(
     replies.some((reply) => reply.text.includes("Beneficiary’s Bank")),
     false
@@ -343,7 +358,7 @@ describe("conversation characterization", () => {
   })
 
   it("sends requisites once after a created therapy session", async () => {
-    const addedSession = makeTherapySession({ descr: "Session note" })
+    const addedSession = makeSavedSession({ descr: "Session note" })
     const commissionRequisites = getTextOfRequisites(
       "Комиссия 50 GEL — реквизиты для оплаты"
     )
@@ -372,20 +387,18 @@ describe("conversation characterization", () => {
       replies.filter((reply) => reply.text === commissionRequisites).length,
       1
     )
-    assert.deepEqual(result, { stepsBack: 2 })
+    assert.equal((result as { stepsBack?: number }).stepsBack, 2)
+    assert.ok(result && typeof result === "object" && "ctx" in result)
   })
 
   it("does not send requisites when the created session has zero commission", async () => {
-    const addedSession = makeTherapySession({
+    const addedSession = makeSavedSession({
       descr: "Session note",
       commission: { currency: CURRENCIES.GEL, value: 0 },
     })
-    const sessions = [
-      makeTherapySession({ duration: numberOfCommissionHours * 60 }),
-    ]
     const { calls, result, replies } = await runTherapySessionAdd({
       response: addedSession,
-      sessions,
+      personHours: numberOfCommissionHours,
     })
     const createCall = calls.find(
       (call) => call.url === "http://dom-api.test/therapy-sessions/me"
@@ -404,11 +417,40 @@ describe("conversation characterization", () => {
       replies.some((reply) => reply.text.includes("Beneficiary’s Bank")),
       false
     )
-    assert.deepEqual(result, { stepsBack: 2 })
+    assert.equal((result as { stepsBack?: number }).stepsBack, 2)
+    assert.ok(result && typeof result === "object" && "ctx" in result)
+  })
+
+  it("prorates the currently entered price and currency against person hours", async () => {
+    for (const [personHours, priceValue, currency, expected] of [
+      [8, 101, CURRENCIES.GEL, 50],
+      [9.5, 100, CURRENCIES.GEL, 25],
+      [9.5, 207, CURRENCIES.USD, 51],
+      [9.9, 100, CURRENCIES.EUR, 5],
+      [10.5, 200, CURRENCIES.RUB, 0],
+    ] as const) {
+      const { calls } = await runTherapySessionAdd({
+        response: makeSavedSession({
+          price: { value: priceValue, currency },
+          commission: { value: expected, currency },
+        }),
+        personHours,
+        answers: [
+          ...therapySessionFormAnswers.slice(0, 3),
+          currency,
+          String(priceValue),
+        ],
+      })
+      const data = calls.find((call) => call.method === "post")?.data
+      assert.deepEqual((data as { commission: unknown }).commission, {
+        value: expected,
+        currency,
+      })
+    }
   })
 
   it("keeps navigation when the requisites reply fails after creation", async () => {
-    const addedSession = makeTherapySession({ descr: "Session note" })
+    const addedSession = makeSavedSession({ descr: "Session note" })
     const commissionRequisites = getTextOfRequisites(
       "Комиссия 50 GEL — реквизиты для оплаты"
     )
@@ -427,7 +469,8 @@ describe("conversation characterization", () => {
       ),
       true
     )
-    assert.deepEqual(result, { stepsBack: 2 })
+    assert.equal((result as { stepsBack?: number }).stepsBack, 2)
+    assert.ok(result && typeof result === "object" && "ctx" in result)
   })
 
   it("does not create a session or send requisites when the form is cancelled", async () => {
@@ -437,7 +480,7 @@ describe("conversation characterization", () => {
     })
 
     assert.equal(calls.length, 0)
-    assert.equal(result, undefined)
+    assert.ok(result && typeof result === "object" && "ctx" in result)
     assert.equal(
       replies.some((reply) =>
         [
