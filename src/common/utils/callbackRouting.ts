@@ -46,8 +46,13 @@ export async function handleCallbackData(
   return false
 }
 
-export async function acknowledgeCallback(ctx: MyContext): Promise<void> {
+export async function acknowledgeCallback(
+  ctx: MyContext,
+  text?: string
+): Promise<void> {
   if (ctx.callbackQuery) {
-    await ctx.answerCallbackQuery().catch(() => undefined)
+    await ctx
+      .answerCallbackQuery(text ? { text } : undefined)
+      .catch(() => undefined)
   }
 }

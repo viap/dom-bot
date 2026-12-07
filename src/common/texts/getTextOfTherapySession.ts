@@ -1,9 +1,12 @@
 import { getLocalDateString } from "@/common/utils/getLocalDateString"
-import { TherapySessionDto } from "@/common/dto/therapySession.dto"
+import { SavedTherapySessionDto } from "@/common/dto/therapySession.dto"
 import { getTextOfData } from "@/common/utils/getTextOfData"
 
 export function getTextOfTherapySession(
-  session: TherapySessionDto,
+  session: Pick<
+    SavedTherapySessionDto,
+    "descr" | "dateTime" | "duration" | "price" | "commission"
+  >,
   title = "",
   separator?: string
 ): string {

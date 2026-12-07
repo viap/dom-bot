@@ -17,6 +17,10 @@ class ReleasedUpdateError extends Error {
   }
 }
 
+export function isReleasedUpdate(ctx: Context): boolean {
+  return releasedUpdates.has(ctx)
+}
+
 // sequentialize() holds a user's update queue until their current update
 // settles. A handler that never settles (e.g. a diverged conversation replay)
 // would silence the bot for that user until a restart. After a generous
@@ -74,7 +78,7 @@ export async function skipSessionWriteIfReleased(
   next: NextFunction
 ): Promise<void> {
   await next()
-  if (releasedUpdates.has(ctx)) {
+  if (isReleasedUpdate(ctx)) {
     throw new ReleasedUpdateError()
   }
 }

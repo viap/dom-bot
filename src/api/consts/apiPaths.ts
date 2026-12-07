@@ -1,3 +1,5 @@
+import { requireCourseId } from "@/api/common/courseResponse"
+
 export const API_PATHS = {
   telegramContact: {
     confirmLink: "/telegram-contact/link/confirm",
@@ -22,6 +24,8 @@ export const API_PATHS = {
   psychologists: {
     all: "/psychologists",
     one: (psychologistId: string) => `/psychologists/${psychologistId}`,
+    myClient: (entryId: string) =>
+      `/psychologists/me/clients/${requireCourseId(entryId)}`,
     clients: (psychologistId: string) =>
       `/psychologists/${psychologistId}/clients`,
     create: "/psychologists",
@@ -62,12 +66,13 @@ export const API_PATHS = {
   },
   therapyRequests: {
     all: "/therapy-requests",
-    one: (therapyRequestId: string) => `/therapy-requests/${therapyRequestId}`,
+    one: (therapyRequestId: string) =>
+      `/therapy-requests/${requireCourseId(therapyRequestId)}`,
     forPsychologist: (psychologistId: string) =>
       `/therapy-requests/psychologist/${psychologistId}`,
     create: "/therapy-requests",
     accept: (therapyRequestId: string) =>
-      `/therapy-requests/${therapyRequestId}/accept`,
+      `/therapy-requests/${requireCourseId(therapyRequestId)}/accept`,
     reject: (therapyRequestId: string) =>
       `/therapy-requests/${therapyRequestId}/reject`,
     edit: (therapyRequestId: string) => `/therapy-requests/${therapyRequestId}`,

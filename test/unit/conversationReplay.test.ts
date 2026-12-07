@@ -9,8 +9,13 @@ import { CURRENCIES } from "@/common/enums/currencies"
 import { ROLES } from "@/common/enums/roles"
 import { MyContext } from "@/common/types/myContext"
 import { SessionData } from "@/common/types/sessionData"
+import { delistify } from "o-son"
 import { AxiosError, InternalAxiosRequestConfig } from "axios"
-import { Bot, MiddlewareFn } from "grammy"
+import { Bot, MiddlewareFn, session } from "grammy"
+import { conversations, createConversation } from "@grammyjs/conversations"
+import { safeCourseExternal } from "@/api/common/courseOutcome"
+import { transitionCourse } from "@/api/common/transitionCourse"
+import { entryId, receipt, rejectHttp, version } from "../helpers/courseApi"
 import { withMockedApiClient } from "../helpers/apiClientMock"
 import { CloningSessionStorage } from "../helpers/cloningSessionStorage"
 import { makeContext, makeFakeConversation } from "../helpers/fakeConversation"
@@ -100,6 +105,100 @@ describe("persisted conversation replay", () => {
   afterEach(() => {
     process.env.API_URL = originalApiUrl
   })
+
+  for (const scenario of ["receipt", "stale", "timeout"] as const) {
+    it(`replays the recorded ${scenario} branch without an HTTP call or private diagnostics`, async (t) => {
+      const mock = withMockedApiClient((config) => {
+        if (scenario === "stale")
+          rejectHttp(config, 409, {
+            statusCode: 409,
+            code: "VERSION_STALE",
+            targetId: entryId,
+            comment: "PRIVATE_COMMENT",
+          })
+        if (scenario === "timeout")
+          throw new AxiosError("PRIVATE_ERROR_MESSAGE", "ETIMEDOUT", config)
+        return { status: 200, data: receipt }
+      })
+      t.after(mock.restore)
+      const storage = new CloningSessionStorage<SessionData>()
+      const bot = new Bot<MyContext>("123:test-token", {
+        botInfo: {
+          id: 123,
+          is_bot: true,
+          first_name: "Test",
+          username: "test_bot",
+          can_join_groups: true,
+          can_read_all_group_messages: false,
+          supports_inline_queries: false,
+        },
+      })
+      bot.use(
+        session({
+          getSessionKey: () => SESSION_KEY,
+          initial: () => ({
+            hasTermsAgreement: true,
+            quizAnswers: {},
+            token: "PRIVATE_JWT",
+          }),
+          storage,
+        })
+      )
+      bot.use(conversations())
+      const branches: string[] = []
+      bot.use(
+        createConversation<MyContext>(async (conversation, ctx) => {
+          const result = await safeCourseExternal(conversation, "write", () =>
+            transitionCourse(
+              ctx,
+              { entryId },
+              {
+                action: "archive",
+                expectedVersion: version,
+                comment: "PRIVATE_COMMENT",
+              }
+            )
+          )
+          branches.push(result.kind === "success" ? result.source : result.kind)
+          await ctx.reply(result.kind)
+          await conversation.wait()
+        }, "courseTest")
+      )
+      bot.hears("open", (ctx) => ctx.conversation.enter("courseTest"))
+      const telegram = installTelegramApiRecorder(bot)
+      await bot.handleUpdate(messageUpdate("open", { updateId: 1 }))
+      const recorded = storedConversation(storage)
+      // grammY snapshots the authenticated context separately from external results.
+      const replay = delistify(JSON.parse(recorded)).courseTest[0].log
+      assert.doesNotMatch(
+        JSON.stringify(replay.u[0].e),
+        /PRIVATE|Authorization|Bearer/
+      )
+      assert.doesNotMatch(
+        recorded,
+        /PRIVATE_COMMENT|PRIVATE_ERROR_MESSAGE|PRIVATE_HEADER/
+      )
+      assert.match(
+        recorded,
+        scenario === "receipt"
+          ? /transitionedAt/
+          : scenario === "stale"
+          ? /VERSION_STALE/
+          : /unknownOutcome/
+      )
+      await bot.handleUpdate(messageUpdate("next", { updateId: 2 }))
+      assert.equal(mock.calls.length, 1)
+      const kind = scenario === "stale" ? "conflict" : "unknownOutcome"
+      assert.deepEqual(
+        branches,
+        scenario === "receipt" ? ["live", "recorded"] : [kind, kind]
+      )
+      assert.deepEqual(
+        telegram.byMethod("sendMessage").map((c) => c.payload.text),
+        [scenario === "receipt" ? "success" : kind]
+      )
+    })
+  }
 
   // Regression: the menu stays active after a therapy request is sent, so the
   // next update replays the whole form. Replay used to refetch psychologists

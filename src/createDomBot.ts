@@ -28,9 +28,11 @@ import { syncRoleAwareCommandsOnChange } from "@/common/middlewares/roleAwareCom
 import {
   UPDATE_WATCHDOG_MS,
   createUpdateWatchdog,
+  isReleasedUpdate,
   skipSessionWriteIfReleased,
 } from "@/common/middlewares/updateWatchdog"
 import { getSessionKey } from "@/common/utils/getSessionKey"
+import { closeCourseDetailMessage } from "@/common/utils/closeCourseDetailMessage"
 import { MyContext } from "@/common/types/myContext"
 import { SessionData, defaultSessionData } from "@/common/types/sessionData"
 import {
@@ -135,6 +137,35 @@ export function createDomBot({
   /** API: login */
   domBot.use(authMiddleware)
 
+  domBot.use(async (ctx, next) => {
+    const key = getSessionKey(ctx)
+    if (key && ctx.chat?.type === "private") {
+      // Use the bot API outside the conversations v1 per-update interceptor.
+      // A thrown transport error there would leave an unfinished replay slot.
+      ctx.closeTrackedCourseDetail = (messageId, retainedContent) =>
+        closeCourseDetailMessage(ctx, domBot.api, messageId, retainedContent)
+      ctx.manualClientAttempt = async (operationId, attemptId) => {
+        // Keep this marker outside the session snapshot saved after the update.
+        // A lost session write must leave the earlier command retryable.
+        const markerKey = "manual-client-attempt/" + key
+        const previous = (await sessionStorage.read(markerKey))
+          ?.manualClientAttempt
+        if (attemptId) {
+          if (isReleasedUpdate(ctx)) throw new Error("Released update")
+          await sessionStorage.write(markerKey, {
+            ...defaultSessionData,
+            manualClientAttempt: { operationId, attemptId },
+          })
+          if (isReleasedUpdate(ctx)) throw new Error("Released update")
+        }
+        return previous?.operationId === operationId
+          ? previous.attemptId
+          : undefined
+      }
+    }
+    await next()
+  })
+
   /** CONVERSATIONS: init */
   domBot.use(conversations())
 
@@ -189,6 +220,14 @@ export function createDomBot({
 
   /* CALLBACKS */
   domBot.on("callback_query:data", async (ctx: MyContext) => {
+    // A current course prompt consumes its own callback inside the conversation.
+    if (ctx.callbackQuery?.data?.startsWith("course:")) {
+      await acknowledgeCallback(
+        ctx,
+        "Кнопка устарела. Используйте последнее сообщение или откройте /menu."
+      )
+      return
+    }
     await acknowledgeCallback(ctx)
     const data = parseCallbackData(ctx.callbackQuery?.data)
 

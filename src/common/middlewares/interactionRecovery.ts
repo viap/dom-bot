@@ -11,6 +11,10 @@ import {
 } from "@/common/utils/callbackRouting"
 import { getLeadingCommand } from "@/common/utils/getFilterByCommand"
 import { createAccessKey } from "@/common/utils/interactionIdentity"
+import {
+  closeCourseDetailMessage,
+  retryCourseDetailCleanup,
+} from "@/common/utils/closeCourseDetailMessage"
 import { CONVERSATION_NAMES } from "@/conversations/enums/conversationNames"
 import { consumeReleasedSessionKey } from "@/common/middlewares/updateWatchdog"
 import { NextFunction } from "grammy"
@@ -46,14 +50,28 @@ export function createInteractionRecoveryGate(conversationVersion: number) {
     const unknownAccessWithHistory =
       previous?.accessKey === undefined && interruptedConversation
     const stuckConversation = released && interruptedConversation
-    let pending = previous?.pendingRecovery
-
-    if (
+    const reset =
       versionMismatch ||
       accessMismatch ||
       unknownAccessWithHistory ||
       stuckConversation
+    const command = getLeadingCommand(ctx)
+    await retryCourseDetailCleanup(ctx)
+    const detailMessageId = ctx.session.courseDetailMessageId
+    if (
+      detailMessageId !== undefined &&
+      (reset || command === BOT_COMMANDS.MENU || command === BOT_COMMANDS.START)
     ) {
+      await closeCourseDetailMessage(
+        ctx,
+        ctx.api,
+        detailMessageId,
+        reset ? undefined : ctx.session.courseDetailRetainedContent
+      )
+    }
+    let pending = previous?.pendingRecovery
+
+    if (reset) {
       if (interruptedConversation) {
         await ctx.conversation.exit()
       }

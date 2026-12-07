@@ -1,12 +1,12 @@
-import { safeExternal } from "@/common/utils/safeExternal"
-import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
+import { safeCourseExternal } from "@/api/common/courseOutcome"
+import {
+  reportCourseWriteFailure,
+  type CourseSubmitGuard,
+} from "@/conversations/coursePrompt"
 import { Conversation } from "@grammyjs/conversations"
 import { updateTherapyRequest } from "@/api/controllerTherapyRequests/updateTherapyRequest"
 import { TherapyRequestDto } from "@/common/dto/therapyRequest.dto"
-import { BOT_ERRORS } from "@/common/enums/botErrors"
 import { MyContext } from "@/common/types/myContext"
-import { notEmpty } from "@/common/utils/notEmpty"
-import { ReplyMarkup } from "@/common/utils/replyMarkup"
 import { FORM_INPUT_TYPES } from "@/components/Form/enums/formInputTypes"
 import { FORM_RESULT_STATUSES } from "@/components/Form/enums/formResultStatuses"
 import { createForm } from "@/components/Form/form"
@@ -20,7 +20,7 @@ const therapyRequestEdit: BotConversation = {
     return CONVERSATION_NAMES.THERAPY_REQUEST_EDIT
   },
 
-  getConversation(therapyRequest: TherapyRequestDto) {
+  getConversation(therapyRequest: TherapyRequestDto, guard: CourseSubmitGuard) {
     return async (
       conversation: Conversation<MyContext>,
       ctx: MyContext
@@ -45,36 +45,31 @@ const therapyRequestEdit: BotConversation = {
       const form = createForm(conversation, ctx, inputs)
       const formResult = await form.requestData()
 
-      if (formResult.status === FORM_RESULT_STATUSES.FINISHED) {
-        let result = false
-        try {
-          result = notEmpty(
-            await safeExternal(conversation, async () => {
-              return await updateTherapyRequest(ctx, therapyRequest._id, {
-                name: formResult.data.name,
-                descr: formResult.data.descr,
-              })
+      const current = form.currentContext
+      if (formResult.status !== FORM_RESULT_STATUSES.FINISHED)
+        return { ctx: current }
+      if (!(await guard(current))) return { ctx: current, stepsBack: 2 }
+      const outcome = await safeCourseExternal(
+        conversation,
+        "write",
+        async () =>
+          Boolean(
+            await updateTherapyRequest(current, therapyRequest._id, {
+              name: formResult.data.name,
+              descr: formResult.data.descr,
             })
           )
-        } catch (e) {
-          conversation.log(BOT_ERRORS.REQUEST, getSafeErrorDetails(e))
-        } finally {
-          if (result === true) {
-            await ctx.reply("*Заявка изменена*", ReplyMarkup.parseModeV2)
-          } else {
-            await ctx.reply(
-              "*Не удалось изменить заявку*",
-              ReplyMarkup.parseModeV2
-            )
-          }
-        }
-
-        return result
-          ? {
-              stepsBack: 2,
-            }
-          : undefined
+      )
+      if (outcome.kind === "success") {
+        await current.reply("Заявка изменена.")
+        return { ctx: current, stepsBack: 2 }
       }
+      await reportCourseWriteFailure(
+        current,
+        outcome,
+        "Не удалось изменить заявку."
+      )
+      return { ctx: current }
     }
   },
 }

@@ -1,0 +1,1947 @@
+import assert from "node:assert/strict"
+import { describe, it, type TestContext } from "node:test"
+import { AxiosError, type InternalAxiosRequestConfig } from "axios"
+import { GrammyError } from "grammy"
+import { calculateSessionCommission } from "@/conversations/therapySessions/add"
+import { createDomBot } from "@/createDomBot"
+import { CURRENCIES } from "@/common/enums/currencies"
+import { ROLES } from "@/common/enums/roles"
+import type { SessionData } from "@/common/types/sessionData"
+import { getLocalTimeString } from "@/common/utils/getLocalTimeString"
+import { parseRuDate } from "@/common/utils/parseRuDate"
+import type { AddTherapySessionDto } from "@/api/dto/addTherapySession.dto"
+import { CloningSessionStorage } from "../helpers/cloningSessionStorage"
+import {
+  entryId,
+  instant,
+  ownerId,
+  rejectHttp,
+  receipt,
+  requestId,
+  userId,
+  version,
+} from "../helpers/courseApi"
+import { withMockedApiClient } from "../helpers/apiClientMock"
+import {
+  makeClient,
+  makePsychologist,
+  makeTherapyRequest,
+  makeTherapySession,
+  makeUser,
+} from "../helpers/fixtures"
+import {
+  callbackUpdate,
+  courseReplyButton,
+  installTelegramApiRecorder,
+  messageUpdate,
+  recordedReplyScreen,
+} from "../helpers/telegram"
+
+const second = "a" + entryId.slice(1)
+const otherOwner = "0" + ownerId.slice(1)
+const altVersion = "1".repeat(64)
+const profile = makePsychologist({ _id: ownerId })
+const ok = (data: unknown) => ({ status: 200, data })
+const archiveComment = "PRIVATE_ARCHIVE [comment]_!"
+const olderComment = "PRIVATE_HISTORY"
+const clientsPath = "/psychologists/me/clients"
+const apiReceiptDate = "2026-12-01T10:00:00.000Z"
+const history = [
+  { action: "archive", at: instant, by: userId, comment: olderComment },
+  { action: "restore", at: instant, by: userId },
+  { action: "archive", at: instant, by: userId, comment: archiveComment },
+]
+const archive = {
+  archivedAt: instant,
+  archivedBy: userId,
+  comment: archiveComment,
+}
+const user = makeUser({ _id: userId, name: "Синтетический клиент" })
+
+function card(id: string, status: "active" | "archived" = "active") {
+  return {
+    ...makeClient({
+      user,
+      descr: id === second ? "Вторая карточка" : "Первая карточка",
+    }),
+    clientEntryId: id,
+    psychologistId: ownerId.toLowerCase(),
+    therapyRequestId: null,
+    status,
+    transitionedAt: status === "archived" ? instant : null,
+    allowedActions: [status === "archived" ? "restore" : "archive"],
+    expectedVersion: version,
+    acceptancePending: false,
+    ...(status === "archived" && { history, archive }),
+    sessions: [],
+    personHours: 0,
+  }
+}
+
+function request(
+  id = requestId,
+  status: "pending" | "accepted" | "archived" = "pending",
+  own = true
+) {
+  return {
+    ...makeTherapyRequest({
+      _id: id,
+      name: "Тестовая заявка",
+      createdAt: instant,
+      accepted: status === "accepted",
+      psychologist: own ? profile : null,
+    }),
+    status,
+    clientEntryId: status === "accepted" ? entryId : null,
+    psychologistId: own ? ownerId : null,
+    therapyRequestId: id,
+    transitionedAt: status === "archived" ? instant : null,
+    allowedActions: [status === "archived" ? "restore" : "archive"],
+    expectedVersion: version,
+    ...(status === "archived" && { history, archive }),
+  }
+}
+
+function harness(
+  t: TestContext,
+  route: (
+    config: InternalAxiosRequestConfig,
+    path: string
+  ) => { status: number; data: unknown },
+  roles = [ROLES.PSYCHOLOGIST],
+  failTelegram?: Parameters<typeof installTelegramApiRecorder>[1]
+) {
+  const previous = process.env.API_URL
+  process.env.API_URL = "http://stage4c.test"
+  const api = withMockedApiClient((config) => {
+    const path = new URL(config.url!).pathname
+    if (path.startsWith("/application-messages")) return ok({ threads: [] })
+    return route(config, path)
+  })
+  t.after(() => {
+    api.restore()
+    if (previous === undefined) delete process.env.API_URL
+    else process.env.API_URL = previous
+  })
+  const storage = new CloningSessionStorage<SessionData>()
+  let updateId = 0
+  const actor = { roles, profile: true }
+  const bot = createDomBot({
+    token: "123:test",
+    sessionStorage: storage,
+    botConfig: {
+      botInfo: {
+        id: 123,
+        is_bot: true,
+        first_name: "Synthetic",
+        username: "synthetic_bot",
+        can_join_groups: false,
+        can_read_all_group_messages: false,
+        supports_inline_queries: false,
+      },
+    },
+    authMiddleware: async (ctx, next) => {
+      ctx.session.token = "BEARER_FOR_" + ctx.update.update_id
+      ctx.session.user = makeUser({ _id: "9".repeat(24), roles: actor.roles })
+      if (actor.profile && actor.roles.includes(ROLES.PSYCHOLOGIST))
+        ctx.session.psychologist = profile
+      else delete ctx.session.psychologist
+      await next()
+    },
+  })
+  const telegram = installTelegramApiRecorder(bot, failTelegram)
+  const messages = () => telegram.byMethod("sendMessage")
+  const screen = (id?: number) => recordedReplyScreen(messages(), id)
+  return {
+    send: async (...texts: string[]) => {
+      for (const text of texts)
+        await bot.handleUpdate(messageUpdate(text, { updateId: ++updateId }))
+    },
+    click: async (action: string, messageId = screen().id) =>
+      bot.handleUpdate(
+        messageUpdate(courseReplyButton(screen(messageId), action), {
+          updateId: ++updateId,
+        })
+      ),
+    legacyClick: async (action: string, messageId = screen().id) =>
+      bot.handleUpdate(
+        callbackUpdate("course:" + action, { messageId, updateId: ++updateId })
+      ),
+    pickPastDate: async () =>
+      bot.handleUpdate(
+        callbackUpdate("n_2025-12-01_0", {
+          messageId: screen().id,
+          updateId: ++updateId,
+        })
+      ),
+    screen,
+    allCalls: () => JSON.stringify(telegram.calls),
+    deletedMessages: () =>
+      telegram
+        .byMethod("deleteMessage")
+        .map(({ payload }) => payload.message_id),
+    editedMessages: () =>
+      telegram.byMethod("editMessageText").map(({ payload }) => payload),
+    messages: () =>
+      messages()
+        .map((x) => x.payload.text)
+        .join("\n"),
+    calls: () =>
+      api.calls.filter((x) => !x.url?.includes("/application-messages")),
+    writes: () =>
+      api.calls.filter(
+        (x) => x.method !== "get" && !x.url?.includes("/application-messages")
+      ),
+    actor,
+    storage,
+  }
+}
+
+describe(
+  "course queues through Telegram and API boundaries",
+  { timeout: 10000 },
+  () => {
+    it("keeps duplicate card numbers after reorder and edits the exact second card", async (t) => {
+      let reversed = false
+      const h = harness(t, (c, path) => {
+        if (c.method === "put") return ok(true)
+        if (path.endsWith("/clients"))
+          return ok(
+            reversed
+              ? [card(entryId), card(second)]
+              : [card(second), card(entryId)]
+          )
+        return ok(card(path.split("/").at(-1)!))
+      })
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      const list = h.screen()
+      assert.deepEqual(
+        list.buttons
+          .slice(0, 2)
+          .map((button) => button.text.split(" · ").at(-1)),
+        ["№ 2", "№ 1"]
+      )
+      reversed = true
+      await h.click("row1", list.id)
+      const detail = h.screen()
+      assert.match(detail.text, /Вторая карточка/)
+      await h.legacyClick("row0", list.id)
+      assert.equal(h.screen().id, detail.id)
+      await h.click("action1", detail.id)
+      await h.legacyClick("action1", detail.id)
+      await h.send("Новое описание")
+      assert.deepEqual(
+        h.writes().map(({ url, data }) => [new URL(url!).pathname, data]),
+        [["/psychologists/me/clients/" + second, { descr: "Новое описание" }]]
+      )
+      const reads = h
+        .calls()
+        .filter((c) => c.method === "get")
+        .map((c) => new URL(c.url!).pathname)
+      assert.deepEqual(
+        new Set(reads),
+        new Set([
+          "/psychologists/me/clients",
+          "/psychologists/me/clients/" + second,
+        ])
+      )
+      assert.match(h.screen().text, /Список клиентов/)
+      assert.deepEqual(
+        h.screen().items.map(({ text }) => text.split(" · ").at(-1)),
+        ["№ 1", "№ 2"]
+      )
+      assert.match(h.allCalls(), /Кнопка устарела/)
+    })
+
+    it("keeps both client views fresh and shows private history only on authorized selected screens", async (t) => {
+      let archived = true
+      const h = harness(t, (c, path) =>
+        path.endsWith("/clients")
+          ? ok(
+              c.params?.status === "archived"
+                ? archived
+                  ? [
+                      {
+                        ...card(entryId, "archived"),
+                        user: { ...user, archive },
+                      },
+                    ]
+                  : []
+                : archived
+                ? []
+                : [card(entryId)]
+            )
+          : ok(card(entryId, archived ? "archived" : "active"))
+      )
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      assert.match(h.screen().text, /Список пуст/)
+      await h.click("back")
+      await h.send("Архив")
+      assert.doesNotMatch(h.allCalls(), /PRIVATE_ARCHIVE|PRIVATE_HISTORY/)
+      assert.doesNotMatch(
+        JSON.stringify(h.storage.read("101/201")),
+        /PRIVATE_ARCHIVE|PRIVATE_HISTORY/
+      )
+      const list = h.screen()
+      assert.deepEqual(
+        list.keyboard[0].map(({ text }) => text),
+        ["Назад", "Основное меню"]
+      )
+      assert.equal(h.messages().match(/^Архив, 🔍:/gm)?.length, 1)
+      await h.click("row0")
+      const archivedCard = h.screen()
+      assert.match(archivedCard.rawText, /:\r\n\r\n\*Имя\*:/)
+      assert.match(archivedCard.rawText, /\*Статус\*: В архиве/)
+      assert.match(
+        archivedCard.rawText,
+        /\r\n\r\n\*Дата архива\*:[^\r]+\r\n\*Комментарий\*:/
+      )
+      assert.ok(
+        h.screen().items.some((button) => button.text === "Восстановить")
+      )
+      assert.ok(h.screen().text.includes(archiveComment))
+      assert.ok(!h.screen().text.includes(olderComment))
+      assert.ok(
+        h
+          .screen()
+          .buttons.every((b) => !/PRIVATE|BEARER|[a-f0-9]{24}/i.test(b.text))
+      )
+      await h.click("history")
+      const historyIndex = h.screen()
+      assert.doesNotMatch(historyIndex.text, /PRIVATE_HISTORY/)
+      await h.click("event0")
+      const historyEvent = h.screen()
+      assert.match(historyEvent.rawText, /\*Комментарий\*: PRIVATE\\_HISTORY/)
+      await h.click("back")
+      for (const id of [
+        list.id,
+        archivedCard.id,
+        historyIndex.id,
+        historyEvent.id,
+      ])
+        assert.ok(!h.deletedMessages().includes(id))
+      const edits = new Map(
+        h
+          .editedMessages()
+          .map(({ message_id, text }) => [message_id, String(text)])
+      )
+      assert.ok(!edits.has(list.id))
+      assert.ok(!edits.has(historyIndex.id))
+      assert.match(edits.get(archivedCard.id) ?? "", /\*Дата архива\*:/)
+      assert.match(edits.get(historyEvent.id) ?? "", /\*Действие\*: В архив/)
+      for (const content of edits.values())
+        assert.doesNotMatch(content, /PRIVATE|Синтетический клиент/)
+      await h.click("back")
+      await h.click("back")
+      assert.match(h.screen().text, /Архив/)
+      await h.legacyClick("row0", list.id)
+      archived = false
+      await h.click("back")
+      await h.send("Архив")
+      assert.match(h.screen().text, /Список пуст/)
+      await h.click("back")
+      await h.send("Список клиентов")
+      await h.click("row0")
+      assert.match(h.screen().text, /Статус: В работе/)
+      assert.doesNotMatch(h.screen().text, /PRIVATE|Восстановить/)
+      const activeCard = h.screen()
+      await h.send("/menu")
+      assert.ok(!h.deletedMessages().includes(activeCard.id))
+      assert.ok(
+        !h
+          .editedMessages()
+          .some(({ message_id }) => message_id === activeCard.id)
+      )
+      assert.deepEqual(h.writes(), [])
+      assert.deepEqual(
+        h
+          .calls()
+          .filter((c) => c.url?.endsWith("/clients"))
+          .map((c) => c.params),
+        [
+          {},
+          { status: "archived" },
+          { status: "archived" },
+          { status: "archived" },
+          {},
+        ]
+      )
+    })
+
+    it("closes the currently displayed card when access changes", async (t) => {
+      const archivedCard = card(entryId, "archived")
+      const h = harness(t, (_c, path) =>
+        ok(
+          path.endsWith("/clients")
+            ? [{ ...archivedCard, user: { ...user, archive } }]
+            : archivedCard
+        )
+      )
+      await h.send("/menu", "Мои клиенты", "Архив")
+      await h.click("row0")
+      const detail = h.screen()
+      assert.ok(detail.text.includes(archiveComment), detail.text)
+
+      h.actor.roles = [ROLES.ACCOUNTANT]
+      await h.send("/menu")
+      assert.ok(h.deletedMessages().includes(detail.id))
+      assert.doesNotMatch(h.screen().text, /PRIVATE_ARCHIVE/)
+      assert.deepEqual(h.writes(), [])
+    })
+
+    for (const scenario of [
+      "absent",
+      "fallback",
+      "restricted",
+      "exhausted",
+    ] as const) {
+      it(
+        "tracks protected Telegram cleanup by outcome: " + scenario,
+        async (t) => {
+          const archivedCard = card(entryId, "archived")
+          const key = "101/201"
+          let protectedId: number
+          const h = harness(
+            t,
+            (_c, path) =>
+              ok(
+                structuredClone(
+                  path === clientsPath ? [archivedCard] : archivedCard
+                )
+              ),
+            [ROLES.PSYCHOLOGIST],
+            {
+              fail: ({ method, payload }) => {
+                if (payload.message_id !== protectedId) return
+                if (method !== "deleteMessage" && method !== "editMessageText")
+                  return
+                if (
+                  method === "editMessageText" &&
+                  scenario === "fallback" &&
+                  payload.text === "Карточка закрыта."
+                )
+                  return
+                if (scenario === "exhausted")
+                  return new Error("PRIVATE_TELEGRAM_FAILURE")
+                const reason =
+                  scenario === "absent" && method === "deleteMessage"
+                    ? "message to delete not found"
+                    : method === "deleteMessage"
+                    ? "message can't be deleted for everyone"
+                    : "message can't be edited"
+                return new GrammyError(
+                  "synthetic rejection",
+                  {
+                    ok: false,
+                    error_code: 400,
+                    description: "Bad Request: " + reason,
+                  },
+                  method,
+                  payload
+                )
+              },
+            }
+          )
+          await h.send("/menu", "Мои клиенты", "Архив")
+          await h.click("row0")
+          protectedId = h.screen().id
+          await h.click("back")
+          assert.match(h.screen().text, /Архив/)
+          assert.ok(h.deletedMessages().includes(protectedId))
+          const read = () => h.storage.read(key)!
+          if (scenario === "absent" || scenario === "fallback") {
+            assert.equal(read().courseDetailCleanup, undefined)
+            assert.equal(
+              h
+                .editedMessages()
+                .some(
+                  ({ message_id, text }) =>
+                    message_id === protectedId && text === "Карточка закрыта."
+                ),
+              scenario === "fallback"
+            )
+            return
+          }
+          const flags = read().courseDetailCleanup!
+          assert.equal(flags[0].messageId, protectedId)
+          assert.equal(
+            flags[0].status,
+            scenario === "restricted" ? "restricted" : "retry"
+          )
+          if (scenario === "exhausted") {
+            for (let retry = 0; retry < 2; retry++) {
+              const stored = read()
+              const pending = stored.courseDetailCleanup?.[0]
+              assert.ok(pending?.status === "retry")
+              pending.retryAt = 0
+              h.storage.write(key, stored)
+              await h.send("/menu")
+            }
+            assert.deepEqual(read().courseDetailCleanup, [
+              { messageId: protectedId, attempts: 3, status: "exhausted" },
+            ])
+          }
+          const attempts = h
+            .deletedMessages()
+            .filter((id) => id === protectedId).length
+          await h.send("/menu", "/menu")
+          assert.equal(
+            h.deletedMessages().filter((id) => id === protectedId).length,
+            attempts
+          )
+          assert.equal(read().courseDetailCleanup?.[0].messageId, protectedId)
+        }
+      )
+    }
+
+    it("retries multiple unresolved details without retaining their text or bypassing access recovery", async (t) => {
+      const archivedCard = card(entryId, "archived")
+      const failures = new Set<number>()
+      const key = "101/201"
+      const h = harness(
+        t,
+        (_c, path) =>
+          ok(
+            structuredClone(
+              path === clientsPath ? [archivedCard] : archivedCard
+            )
+          ),
+        [ROLES.PSYCHOLOGIST],
+        {
+          fail: ({ method, payload }) =>
+            (method === "editMessageText" || method === "deleteMessage") &&
+            failures.has(Number(payload.message_id))
+              ? new Error("PRIVATE_TELEGRAM_TRANSPORT")
+              : undefined,
+        }
+      )
+      await h.send("/menu", "Мои клиенты", "Архив")
+      await h.click("row0")
+      const cardId = h.screen().id
+      failures.add(cardId)
+      await h.click("history")
+      await h.click("event0")
+      const eventId = h.screen().id
+      failures.add(eventId)
+      await h.click("back")
+      await h.click("event0")
+      const activeId = h.screen().id
+
+      const stored = h.storage.read(key)!
+      const queue = stored.courseDetailCleanup!
+      assert.deepEqual(
+        queue.map(({ messageId }) => messageId),
+        [cardId, eventId]
+      )
+      assert.equal(stored.courseDetailMessageId, activeId)
+      assert.doesNotMatch(JSON.stringify(queue), /PRIVATE|Комментарий/)
+      for (const entry of queue) {
+        assert.ok(entry.status === "retry")
+        entry.retryAt = 0
+      }
+      h.storage.write(key, stored)
+      failures.clear()
+      h.actor.roles = [ROLES.ACCOUNTANT]
+      // One eligible deferred attempt per update, plus the active detail on access reset.
+      const before = h.deletedMessages().length
+      await h.send("/menu")
+      assert.deepEqual(h.deletedMessages().slice(before), [cardId, activeId])
+      assert.deepEqual(
+        h.storage
+          .read(key)
+          ?.courseDetailCleanup?.map(({ messageId }) => messageId),
+        [eventId]
+      )
+      await h.send("/menu")
+      assert.equal(h.deletedMessages().at(-1), eventId)
+      assert.equal(h.storage.read(key)?.courseDetailCleanup, undefined)
+      assert.doesNotMatch(h.screen().text, /PRIVATE/)
+      assert.deepEqual(h.writes(), [])
+    })
+
+    for (const [roles, section, path] of [
+      [[ROLES.PSYCHOLOGIST], "Мои заявки", "/therapy-requests/psychologist/me"],
+      [[ROLES.ADMIN, ROLES.PSYCHOLOGIST], "Заявки", "/therapy-requests"],
+    ] as const) {
+      it(
+        "uses the server filters for " +
+          section +
+          " and never substitutes a client route",
+        async (t) => {
+          const archivedId = "f" + requestId.slice(1)
+          const h = harness(
+            t,
+            (c, url) => {
+              if (url === path)
+                return ok(
+                  c.params.status
+                    ? [
+                        request(
+                          archivedId,
+                          "archived",
+                          section === "Мои заявки"
+                        ),
+                      ]
+                    : []
+                )
+              return ok(
+                request(archivedId, "archived", section === "Мои заявки")
+              )
+            },
+            [...roles]
+          )
+          await h.send("/menu", section, "Новые заявки")
+          await h.click("back")
+          await h.send("Принятые заявки")
+          await h.click("back")
+          await h.send("Архив")
+          await h.click("row0")
+          assert.match(h.screen().text, /В архиве/)
+          assert.deepEqual(
+            h.calls().map((c) => [new URL(c.url!).pathname, c.params]),
+            [
+              [path, { accepted: false }],
+              [path, { accepted: true }],
+              [path, { status: "archived" }],
+              ["/therapy-requests/" + archivedId, undefined],
+            ]
+          )
+        }
+      )
+    }
+
+    for (const button of ["Принять", "Отклонить"] as const) {
+      it(
+        "uses a plain date on the request action and sends the current request on one press: " +
+          button,
+        async (t) => {
+          const h = harness(t, (c, path) => {
+            if (c.method === "post") return ok(true)
+            return ok(path.endsWith("/me") ? [request()] : request())
+          })
+          await h.send("/menu", "Мои заявки", "Новые заявки")
+          await h.click("row0")
+          assert.deepEqual(
+            h.screen().items.map(({ text }) => text),
+            [
+              "Принять заявку от 02.12.2026",
+              "Отклонить заявку от 02.12.2026",
+              "Перенаправить заявку",
+              "Закрыть до принятия",
+            ]
+          )
+          await h.send(button + " заявку от 02.12.2026")
+          assert.deepEqual(
+            h.writes().map(({ url }) => new URL(url!).pathname),
+            [
+              "/therapy-requests/" +
+                requestId +
+                (button === "Принять" ? "/accept" : "/reject"),
+            ]
+          )
+        }
+      )
+    }
+
+    it("uses name and then time for matching dates before numbering identical labels", async (t) => {
+      const ids = ["0", "1", "2"].map((start) => start + requestId.slice(1))
+      const rows = [
+        { ...request(), name: "Другой заявитель" },
+        { ...request(ids[0]) },
+        { ...request(ids[1]), createdAt: "2026-12-02T15:00:00.000Z" },
+        { ...request(ids[2]) },
+      ]
+      const h = harness(t, (_c, path) =>
+        ok(
+          path.endsWith("/me")
+            ? rows
+            : rows.find(({ _id }) => path.endsWith(_id))
+        )
+      )
+      await h.send("/menu", "Мои заявки", "Новые заявки")
+      const matchingTime = getLocalTimeString(instant)
+      const otherTime = getLocalTimeString(rows[2].createdAt)
+      const actionLabels = [
+        "02.12.2026 в " + matchingTime + " · Тестовая заявка · № 2",
+        "02.12.2026 в " + otherTime + " · Тестовая заявка",
+        "02.12.2026 в " + matchingTime + " · Тестовая заявка · № 1",
+        "02.12.2026 · Другой заявитель",
+      ]
+      for (const [index, label] of actionLabels.entries()) {
+        await h.click("row" + index)
+        assert.equal(h.screen().items[0].text, "Принять заявку от " + label)
+        assert.equal(h.screen().items[1].text, "Отклонить заявку от " + label)
+        await h.click("back")
+      }
+      assert.equal(h.writes().length, 0)
+    })
+
+    it("uses the second exact request and rejects a new version after the same-date list is reordered", async (t) => {
+      const secondRequest = "1" + requestId.slice(1)
+      let reordered = false
+      let movedVersion = false
+      const h = harness(t, (_c, path) => {
+        if (path.endsWith("/me"))
+          return ok(
+            reordered
+              ? [request(), request(secondRequest)]
+              : [request(secondRequest), request()]
+          )
+        return ok({
+          ...request(path.split("/").at(-1)),
+          ...(movedVersion ? { expectedVersion: altVersion } : {}),
+        })
+      })
+      await h.send("/menu", "Мои заявки", "Новые заявки")
+      assert.notEqual(h.screen().buttons[0].text, h.screen().buttons[1].text)
+      reordered = true
+      await h.click("row1")
+      assert.match(h.screen().text, /Тестовая заявка/)
+      movedVersion = true
+      await h.click("action0")
+      assert.match(h.messages(), /Версия карточки/)
+      assert.deepEqual(
+        new Set(
+          h
+            .calls()
+            .filter((c) => !c.url?.endsWith("/me"))
+            .map((c) => new URL(c.url!).pathname)
+        ),
+        new Set(["/therapy-requests/" + secondRequest])
+      )
+      assert.deepEqual(h.writes(), [])
+    })
+
+    for (const [kind, message] of [
+      ["notFound", /не найдена/],
+      ["forbidden", /Доступ.*ограничен/],
+      ["transferred", /Назначение/],
+      ["archived", /перемещена в архив/],
+      ["version", /Версия карточки/],
+    ] as const) {
+      it("rejects a stale request after " + kind, async (t) => {
+        let changed = false
+        const h = harness(t, (c, path) => {
+          if (path.endsWith("/me")) return ok([request()])
+          if (!changed) return ok(request())
+          if (kind === "notFound" || kind === "forbidden")
+            return rejectHttp(c, kind === "notFound" ? 404 : 403, {
+              message: "PRIVATE_API_DETAIL",
+            })
+          return ok({
+            ...request(requestId, kind === "archived" ? "archived" : "pending"),
+            ...(kind === "transferred" ? { psychologistId: otherOwner } : {}),
+            ...(kind === "version" ? { expectedVersion: altVersion } : {}),
+          })
+        })
+        await h.send("/menu", "Мои заявки", "Новые заявки")
+        await h.click("row0")
+        changed = true
+        await h.click("action0")
+        assert.match(h.messages(), message)
+        assert.doesNotMatch(h.messages(), /PRIVATE_API_DETAIL|PRIVATE_ARCHIVE/)
+        assert.deepEqual(h.writes(), [])
+        assert.match(h.screen().text, /Новые заявки/)
+      })
+    }
+
+    it("keeps Editor foreign accepted detail read-only and requires current access before displaying it", async (t) => {
+      const editorArchive = {
+        ...request(requestId, "archived"),
+        allowedActions: [],
+        accepted: true,
+      }
+      delete editorArchive.archive
+      delete editorArchive.history
+      const h = harness(
+        t,
+        (_c, path) =>
+          ok(
+            path === "/therapy-requests"
+              ? [request(requestId, "archived")]
+              : editorArchive
+          ),
+        [ROLES.EDITOR]
+      )
+      await h.send("/menu", "Заявки", "Архив")
+      const queue = h.screen()
+      await h.click("row0")
+      assert.match(h.screen().text, /Заявка принята: да/)
+      assert.doesNotMatch(h.screen().text, /PRIVATE|Доступные действия/)
+      assert.deepEqual(
+        h.screen().buttons.map((b) => b.text),
+        ["Назад", "Основное меню"]
+      )
+      const detailId = h.screen().id
+      h.actor.roles = [ROLES.ACCOUNTANT]
+      const n = h.calls().length
+      await h.legacyClick("row0", queue.id)
+      assert.equal(h.calls().length, n)
+      assert.deepEqual(h.writes(), [])
+    })
+
+    it("leaves personal queues closed when the psychologist profile is missing", async (t) => {
+      const h = harness(t, () => {
+        throw new Error("Unexpected queue read")
+      })
+      h.actor.profile = false
+      await h.send("/menu", "Мои клиенты", "Архив")
+      assert.equal(h.calls().length, 0)
+    })
+
+    it("paginates and searches the archived API array in order and keeps non-addressable rows read-only", async (t) => {
+      const rows = Array.from({ length: 12 }, (_, i) => ({
+        ...card(i.toString(16).padStart(24, "a"), "archived"),
+        user: { ...user, name: "Клиент " + (i === 1 ? 11 : i) },
+        ...(i === 10 && { clientEntryId: undefined }),
+      }))
+      const h = harness(t, (_c, path) => {
+        assert.match(path, /\/clients$/)
+        return ok(rows)
+      })
+      await h.send("/menu", "Мои клиенты", "Архив")
+      assert.deepEqual(
+        h
+          .screen()
+          .buttons.slice(0, 10)
+          .map((b) => b.text),
+        rows
+          .slice(0, 10)
+          .map(
+            (row, index) =>
+              row.user.name +
+              " · ручная карточка" +
+              (index === 1 ? " · № 1" : "")
+          )
+      )
+      assert.match(h.screen().keyboard.at(-1)?.[0]?.text ?? "", />$/)
+      await h.click("next")
+      assert.match(h.screen().buttons[0].text, /Клиент 10.*недоступна/)
+      assert.equal(
+        h.screen().items[1].text,
+        "Клиент 11 · ручная карточка · № 2"
+      )
+      await h.click("row0")
+      assert.match(h.messages(), /проверка администратором/)
+      await h.click("back")
+      await h.send("кЛиЕнТ 11")
+      assert.deepEqual(
+        h.screen().items.map(({ text }) => text),
+        [
+          "Клиент 11 · ручная карточка · № 1",
+          "Клиент 11 · ручная карточка · № 2",
+        ]
+      )
+      await h.send("несуществующий клиент")
+      assert.match(h.screen().text, /ничего не найдено/)
+      assert.deepEqual(h.screen().items, [])
+      await h.send("Очистить поиск")
+      assert.equal(h.screen().items.length, 10)
+      await h.click("next")
+      await h.click("previous")
+      assert.match(h.screen().items[0].text, /^Клиент 0/)
+      await h.click("root")
+      assert.match(h.screen().text, /^Основное меню/)
+
+      for (const call of h.calls())
+        assert.deepEqual(call.params, { status: "archived" })
+    })
+
+    it("keeps a card named like a navigation button selectable", async (t) => {
+      const namedLikeBack = {
+        ...card(entryId),
+        user: { ...user, name: "Назад" },
+      }
+      const h = harness(t, (_request, path) =>
+        ok(path === clientsPath ? [namedLikeBack] : namedLikeBack)
+      )
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      assert.equal(h.screen().keyboard[0][0].text, "Назад")
+      assert.equal(h.screen().items[0].text, "Назад · карточка")
+      await h.click("row0")
+      assert.match(h.screen().text, /Первая карточка/)
+      await h.click("back")
+      assert.match(h.screen().text, /Список клиентов/)
+    })
+
+    it("distinguishes a client named 2 > from the central pagination button", async (t) => {
+      const namedLikePage = {
+        ...card(entryId),
+        user: { ...user, name: "2 >" },
+      }
+      const rows = Array.from({ length: 10 }, (_, i) => ({
+        ...card(i.toString(16).padStart(24, "b")),
+        user: { ...user, name: "Клиент " + (i + 1) },
+      }))
+      const h = harness(t, (_request, path) => {
+        if (path === clientsPath) return ok([...rows, namedLikePage])
+        assert.equal(path, clientsPath + "/" + entryId)
+        return ok(namedLikePage)
+      })
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      assert.equal(h.screen().items[0].text, "2 > · карточка")
+      assert.equal(h.screen().keyboard.at(-1)?.[0]?.text, "2 >")
+      await h.send("2 >")
+      assert.equal(h.screen().items[0].text, "Клиент 1")
+      assert.equal(h.screen().keyboard.at(-1)?.[0]?.text, "< 1")
+      await h.send("< 1", "2 > · карточка")
+      assert.match(h.screen().text, /Имя: 2 >/)
+    })
+
+    it("places Archive last in My Clients and deletes only the selected manual card", async (t) => {
+      const h = harness(t, (c, path) =>
+        ok(
+          c.method === "delete"
+            ? true
+            : path === clientsPath
+            ? [card(entryId), card(second)]
+            : card(path.split("/").at(-1)!)
+        )
+      )
+      await h.send("/menu", "Мои клиенты")
+      assert.deepEqual(
+        h.screen().items.map(({ text }) => text),
+        ["Список клиентов", "Добавить клиента", "Статистика", "Архив"]
+      )
+      await h.send("Список клиентов")
+      await h.click("row0")
+      assert.match(h.screen().text, /Вторая карточка/)
+      assert.ok(
+        h.screen().items.some(({ text }) => text === "Удалить карточку")
+      )
+      await h.send("Удалить карточку")
+      assert.deepEqual(
+        h.writes().map(({ method, url }) => [method, new URL(url!).pathname]),
+        [["delete", clientsPath + "/" + second]]
+      )
+    })
+
+    it("uses the request date on the admin delete button and checks the selected request", async (t) => {
+      const path = "/therapy-requests/" + requestId
+      const h = harness(
+        t,
+        (c, route) =>
+          ok(
+            c.method === "delete"
+              ? true
+              : route === "/therapy-requests"
+              ? [request()]
+              : request()
+          ),
+        [ROLES.ADMIN]
+      )
+      await h.send("/menu", "Заявки", "Новые заявки")
+      await h.click("row0")
+      assert.ok(
+        h
+          .screen()
+          .items.some(({ text }) => text === "Удалить заявку от 02.12.2026")
+      )
+      await h.send("Удалить заявку от 02.12.2026")
+      assert.deepEqual(
+        h.writes().map(({ method, url }) => [method, new URL(url!).pathname]),
+        [["delete", path]]
+      )
+    })
+
+    it("lists same-day sessions by time and number and deletes only the selected session", async (t) => {
+      const sameTime = Date.parse(instant)
+      const sessions = [
+        makeTherapySession({
+          _id: "1".repeat(24),
+          client: user,
+          psychologist: profile,
+          clientEntryId: entryId,
+          dateTime: sameTime,
+        }),
+        makeTherapySession({
+          _id: "2".repeat(24),
+          client: user,
+          psychologist: profile,
+          clientEntryId: entryId,
+          dateTime: sameTime,
+          createdAt: new Date().toISOString(),
+        }),
+        makeTherapySession({
+          _id: "3".repeat(24),
+          client: user,
+          psychologist: profile,
+          clientEntryId: entryId,
+          dateTime: sameTime + 3600000,
+        }),
+      ]
+      const row = {
+        ...card(entryId),
+        sessions: sessions.map(({ _id, dateTime }) => ({ _id, dateTime })),
+      }
+      const h = harness(t, (c, path) => {
+        if (c.method === "delete") return ok(true)
+        if (path === clientsPath) return ok([row])
+        if (path === clientsPath + "/" + entryId) return ok(row)
+        return ok(sessions.find(({ _id }) => path.endsWith(_id)))
+      })
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      await h.click("action0")
+      const prefix = "Сессия от 02.12.2026 в "
+      assert.deepEqual(
+        h.screen().items.map(({ text }) => text),
+        [
+          prefix + getLocalTimeString(sameTime + 3600000),
+          prefix + getLocalTimeString(sameTime) + " · № 1",
+          prefix + getLocalTimeString(sameTime) + " · № 2",
+        ]
+      )
+      await h.click("session2")
+      await h.send("Удалить сессию от 02.12.2026")
+      assert.deepEqual(
+        h.writes().map(({ method, url }) => [method, new URL(url!).pathname]),
+        [["delete", "/therapy-sessions/" + sessions[1]._id]]
+      )
+    })
+
+    for (const variant of ["removed", "readError"] as const) {
+      it(
+        "explains a blocked session deletion when the course is " + variant,
+        async (t) => {
+          const session = makeTherapySession({
+            _id: "2".repeat(24),
+            client: user,
+            psychologist: profile,
+            clientEntryId: entryId,
+            dateTime: Date.parse(instant),
+            createdAt: new Date().toISOString(),
+          })
+          const row = {
+            ...card(entryId),
+            sessions: [{ _id: session._id, dateTime: session.dateTime }],
+          }
+          let block = false
+          const h = harness(t, (c, path) => {
+            if (c.method === "delete") throw new Error("Unexpected deletion")
+            if (path === clientsPath) return ok([row])
+            if (path === clientsPath + "/" + entryId) {
+              if (!block) return ok(row)
+              return variant === "removed"
+                ? ok({ ...row, sessions: [] })
+                : rejectHttp(c, 503, {})
+            }
+            assert.equal(path, "/therapy-sessions/" + session._id)
+            return ok(session)
+          })
+          await h.send("/menu", "Мои клиенты", "Список клиентов")
+          await h.click("row0")
+          await h.click("action0")
+          await h.click("session0")
+          assert.ok(
+            h.screen().items.some((b) => b.text.startsWith("Удалить сессию"))
+          )
+          block = true
+          await h.send("Удалить сессию от 02.12.2026")
+          assert.match(
+            h.messages(),
+            variant === "removed"
+              ? /Сессия недоступна в этой карточке/
+              : /Не удалось загрузить карточку. Откройте её заново/
+          )
+          assert.equal(h.writes().length, 0)
+          assert.match(h.screen().text, /Список сессий/)
+        }
+      )
+    }
+
+    it("closes an active session list on access recovery", async (t) => {
+      const row = {
+        ...card(entryId),
+        sessions: [{ _id: requestId, dateTime: Date.parse(instant) }],
+      }
+      const h = harness(t, (_c, path) => ok(path === clientsPath ? [row] : row))
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      await h.click("action0")
+      const list = h.screen()
+      h.actor.roles = [ROLES.USER]
+      await h.click("session0")
+      assert.ok(h.deletedMessages().includes(list.id))
+      assert.equal(h.writes().length, 0)
+    })
+
+    it("rechecks an edit at submission, reports uncertain writes and never replays them from a stale callback", async (t) => {
+      let moved = false
+      let fail = false
+      const h = harness(t, (c, path) => {
+        if (c.method === "put") {
+          assert.ok(fail)
+          throw new AxiosError("PRIVATE_TOKEN_DIAGNOSTIC", "ETIMEDOUT", c)
+        }
+        if (path.endsWith("/clients")) return ok([card(entryId)])
+        return ok(card(entryId, moved ? "archived" : "active"))
+      })
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      await h.click("action1")
+      moved = true
+      await h.send("Первое описание")
+      assert.match(h.messages(), /перемещена в архив/)
+      assert.equal(h.writes().length, 0)
+      moved = false
+      fail = true
+      await h.click("row0")
+      const cardScreen = h.screen()
+      await h.click("action1")
+      await h.send("Новое описание")
+      await h.legacyClick("action1", cardScreen.id)
+      assert.match(h.messages(), /Результат действия не подтверждён/)
+      assert.doesNotMatch(h.allCalls(), /PRIVATE_TOKEN_DIAGNOSTIC/)
+      assert.equal(h.writes().length, 1)
+    })
+
+    it("loads a queue again when reopened after a read failure", async (t) => {
+      let canLoad = false
+      const h = harness(t, (c) =>
+        canLoad ? ok([]) : rejectHttp(c, 503, { message: archiveComment })
+      )
+      await h.send("/menu", "Мои клиенты", "Архив")
+      assert.match(h.screen().text, /Не удалось загрузить список/)
+      canLoad = true
+      await h.click("back")
+      await h.send("Архив")
+      assert.match(h.screen().text, /Список пуст/)
+      assert.doesNotMatch(h.allCalls(), /PRIVATE_ARCHIVE/)
+    })
+
+    it("opens an optional comment form on the exact second card and only archives on Finish", async (t) => {
+      let archived = false
+      const exactPath = clientsPath + "/" + second
+      const h = harness(t, (c, path) => {
+        if (c.method === "post") {
+          assert.equal(path, exactPath + "/archive")
+          archived = true
+          return ok({
+            ...receipt,
+            therapyRequestId: null,
+            clientEntryId: second,
+            transitionedAt: apiReceiptDate,
+          })
+        }
+        if (path === clientsPath)
+          return ok(archived ? [card(entryId)] : [card(second), card(entryId)])
+        return ok({
+          ...card(second, archived ? "archived" : "active"),
+          sessions: [{ _id: requestId, dateTime: 0 }],
+          history,
+        })
+      })
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row1")
+      assert.match(h.screen().text, /Сессии в карточке: 1/)
+      assert.deepEqual(
+        h
+          .screen()
+          .items.slice(-2)
+          .map(({ text }) => text),
+        ["История архива", "В архив"]
+      )
+      await h.click("archive")
+      const prompt = h.screen()
+      const details = h.screen(prompt.id - 1)
+      assert.match(
+        details.text,
+        /В архив перейдёт только карточка клиента\. Связанной заявки нет/
+      )
+      assert.ok(details.text.includes(second))
+      assert.match(prompt.rawText, /Введите \*КОММЕНТАРИЙ\* или пропустите/)
+      assert.doesNotMatch(prompt.text, /Enter|500|Завершить/)
+      assert.deepEqual(
+        prompt.items.map(({ text }) => text),
+        ["Пропустить"]
+      )
+      await h.send("Черновик, который не отправили")
+      const confirmation = h.screen()
+      assert.match(confirmation.text, /Комментарий добавлен/)
+      assert.deepEqual(
+        confirmation.items.map(({ text }) => text),
+        ["Завершить"]
+      )
+      assert.equal(h.writes().length, 0)
+      assert.ok(h.deletedMessages().includes(details.id))
+      await h.click("back")
+      assert.deepEqual(
+        h.screen().items.map(({ text }) => text),
+        ["Пропустить"]
+      )
+      assert.ok(h.deletedMessages().includes(confirmation.id))
+      await h.click("back")
+      assert.match(h.screen().text, /Вторая карточка/)
+      assert.equal(h.writes().length, 0)
+      await h.click("archive")
+      await h.click("skip")
+      assert.match(h.screen().text, /Комментарий пропущен/)
+      assert.equal(h.writes().length, 0)
+      await h.click("finish")
+      assert.equal(h.screen().items.length, 1)
+      await h.send("Завершить")
+      assert.deepEqual(
+        h.writes().map(({ data }) => data),
+        [{ expectedVersion: version }]
+      )
+      assert.match(
+        h.messages(),
+        /\*Статус\*: В архиве\r\n\*Состояние изменено\*: 01\\\.12\\\.2026/
+      )
+    })
+
+    for (const from of ["client", "request"] as const) {
+      it(
+        "moves the linked pair with one command from the " +
+          from +
+          " view and restores the original working view",
+        async (t) => {
+          let archived = false
+          const clientPath = clientsPath + "/" + entryId
+          const requestPath = "/therapy-requests/" + requestId
+          const source = from === "client" ? clientPath : requestPath
+          const h = harness(t, (c, path) => {
+            const entry = {
+              ...card(entryId, archived ? "archived" : "active"),
+              expectedVersion: archived ? altVersion : version,
+              therapyRequestId: requestId,
+              therapyRequest: { _id: requestId, createdAt: instant },
+            }
+            const pairedRequest = {
+              ...request(requestId, archived ? "archived" : "accepted"),
+              accepted: true,
+              name: "Имя из заявки",
+              clientEntryId: entryId,
+              expectedVersion: archived ? altVersion : version,
+            }
+            if (c.method === "post") {
+              assert.equal(path, source + (archived ? "/restore" : "/archive"))
+              archived = !archived
+              return ok({
+                ...receipt,
+                status: archived ? "archived" : "accepted",
+              })
+            }
+            if (path.toLowerCase() === clientPath.toLowerCase())
+              return ok(entry)
+            if (path === requestPath) return ok(pairedRequest)
+            const inArchive = c.params?.status === "archived"
+            assert.ok(
+              path === clientsPath ||
+                path === "/therapy-requests/psychologist/me"
+            )
+            return ok(
+              archived === inArchive
+                ? [path === clientsPath ? entry : pairedRequest]
+                : []
+            )
+          })
+          const group = from === "client" ? "Мои клиенты" : "Мои заявки"
+          const working =
+            from === "client" ? "Список клиентов" : "Принятые заявки"
+          await h.send("/menu", group, working)
+          await h.click("row0")
+          await h.click("archive")
+          const details = h.screen(h.screen().id - 1)
+          assert.match(
+            details.text,
+            /Карточка клиента и принятая заявка вместе перейдут в архив/
+          )
+          assert.match(details.text, /Клиент: Синтетический клиент/)
+          assert.match(details.text, /Психолог: .+/)
+          assert.match(details.text, /Дата заявки: 02\.12\.2026/)
+          await h.click("skip")
+          await h.click("finish")
+          assert.match(h.screen().text, /Список пуст/)
+          await h.click("back")
+          await h.send("Архив")
+          await h.click("row0")
+          await h.click("restore")
+          assert.match(
+            h.screen().text,
+            /Карточка клиента и принятая заявка вернутся в рабочие списки/
+          )
+          await h.click("back")
+          await h.click("back")
+          assert.equal(h.writes().length, 1)
+          await h.click("row0")
+          await h.click("restore")
+          await h.click("confirmTransition")
+          assert.deepEqual(
+            h.writes().map(({ data }) => data),
+            [{ expectedVersion: version }, { expectedVersion: altVersion }]
+          )
+          assert.match(
+            h.messages(),
+            /\*Статус\*: Принята\r\n\*Состояние изменено\*:/
+          )
+          assert.match(h.screen().text, new RegExp(working))
+          assert.ok(
+            h
+              .screen()
+              .buttons.some((b) =>
+                b.text.includes(
+                  from === "client" ? "Синтетический клиент" : "Имя из заявки"
+                )
+              )
+          )
+        }
+      )
+    }
+
+    it("archives and restores an unassigned Editor request without creating a client", async (t) => {
+      let archived = false
+      const h = harness(
+        t,
+        (c, path) => {
+          if (c.method === "post") {
+            assert.equal(
+              path,
+              "/therapy-requests/" +
+                requestId +
+                (archived ? "/restore" : "/archive")
+            )
+            archived = !archived
+            return ok({
+              ...receipt,
+              clientEntryId: null,
+              psychologistId: null,
+              status: archived ? "archived" : "pending",
+            })
+          }
+          const row = {
+            ...request(requestId, archived ? "archived" : "pending", false),
+            expectedVersion: archived ? altVersion : version,
+          }
+          return ok(
+            path === "/therapy-requests"
+              ? archived === (c.params?.status === "archived")
+                ? [row]
+                : []
+              : row
+          )
+        },
+        [ROLES.EDITOR]
+      )
+      await h.send("/menu", "Заявки", "Новые заявки")
+      await h.click("row0")
+      await h.click("archive")
+      const details = h.screen(h.screen().id - 1)
+      assert.match(details.text, /Закрыть до принятия\?/)
+      assert.match(details.text, /только непринятая заявка/)
+      await h.click("skip")
+      await h.click("finish")
+      await h.click("back")
+      await h.send("Архив")
+      await h.click("row0")
+      await h.click("restore")
+      await h.click("confirmTransition")
+      assert.match(h.messages(), /\*Статус\*: Новая\r\n\*Состояние изменено\*:/)
+      assert.match(h.screen().text, /Новые заявки/)
+      assert.deepEqual(h.calls().at(-1)?.params, { accepted: false })
+      assert.equal(h.writes().length, 2)
+    })
+
+    it("retains the exact normalized comment after a lost response and recovers the original receipt only on explicit repeat", async (t) => {
+      let archived = false
+      const punctuation = "[*x*](_!) \\ # "
+      const sentComment = punctuation + "a".repeat(500 - punctuation.length)
+      const h = harness(t, (c, path) => {
+        if (c.method === "post") {
+          if (!archived) {
+            archived = true
+            throw new AxiosError("PRIVATE_SERVER_BODY", "ETIMEDOUT", c)
+          }
+          return ok({
+            ...receipt,
+            therapyRequestId: null,
+            transitionedAt: apiReceiptDate,
+          })
+        }
+        if (path === clientsPath) return ok(archived ? [] : [card(entryId)])
+        return ok({
+          ...card(entryId, archived ? "archived" : "active"),
+          expectedVersion: archived ? altVersion : version,
+        })
+      })
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      await h.click("archive")
+      await h.send("a".repeat(501))
+      assert.match(h.messages(), /Комментарий слишком длинный/)
+      assert.deepEqual(
+        h.screen().items.map(({ text }) => text),
+        ["Пропустить"]
+      )
+      assert.doesNotMatch(h.messages(), /a{501}/)
+      assert.equal(h.writes().length, 0)
+      await h.send("  " + sentComment + "  ")
+      assert.ok(!h.messages().includes(sentComment))
+      assert.ok(h.screen().buttons.every((b) => !b.text.includes(sentComment)))
+      assert.equal(h.writes().length, 0)
+      await h.click("finish")
+      assert.match(
+        h.screen().text,
+        /не удалось подтвердить.*\nТекущий статус: В архиве/
+      )
+      assert.doesNotMatch(h.screen().text, /PRIVATE_|\[\*x\*\]/)
+      await h.send("Завершить")
+      assert.equal(h.writes().length, 1)
+      assert.doesNotMatch(
+        h.messages(),
+        /\*Состояние изменено\*: 01\\\.12\\\.2026/
+      )
+      const retry = h.screen().id
+      await h.click("repeat")
+      await h.click("repeat", retry)
+      assert.deepEqual(
+        h.writes().map(({ data }) => data),
+        [
+          { expectedVersion: version, comment: sentComment },
+          { expectedVersion: version, comment: sentComment },
+        ]
+      )
+      assert.match(
+        h.messages(),
+        /\*Статус\*: В архиве\r\n\*Состояние изменено\*: 01\\\.12\\\.2026/
+      )
+      assert.doesNotMatch(
+        h.allCalls(),
+        /PRIVATE_SERVER_BODY|PRIVATE_ARCHIVE|BEARER_FOR_/
+      )
+    })
+
+    it("treats a blank comment as omitted and discards comments on form cancellation", async (t) => {
+      const h = harness(t, (c, path) => {
+        if (c.method === "post")
+          return ok({ ...receipt, therapyRequestId: null })
+        return ok(path === clientsPath ? [card(entryId)] : card(entryId))
+      })
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      await h.click("archive")
+      await h.send("Текст до выхода в меню")
+      await h.click("root")
+      assert.equal(h.writes().length, 0)
+      assert.match(h.screen().text, /Основное меню/)
+      await h.send("Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      await h.click("archive")
+      await h.send("   ")
+      assert.match(h.screen().text, /Комментарий пропущен/)
+      assert.equal(h.writes().length, 0)
+      await h.click("finish")
+      assert.deepEqual(
+        h.writes().map(({ data }) => data),
+        [{ expectedVersion: version }]
+      )
+    })
+
+    it("rechecks the displayed version on Finish after skipping the comment", async (t) => {
+      let detailVersion = version
+      const h = harness(t, (_c, path) =>
+        path === clientsPath
+          ? ok([card(entryId)])
+          : ok({ ...card(entryId), expectedVersion: detailVersion })
+      )
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      await h.click("archive")
+      await h.click("skip")
+      assert.equal(h.writes().length, 0)
+      detailVersion = altVersion
+      await h.click("finish")
+      assert.match(h.messages(), /Версия.*карточки изменились/)
+      assert.equal(h.writes().length, 0)
+    })
+
+    for (const action of ["archive", "restore"] as const) {
+      it(
+        "identifies the cross-owner Admin target and rejects a changed linked entry on " +
+          action,
+        async (t) => {
+          let changed = false
+          const archived = action === "restore"
+          const row = {
+            ...request(requestId, archived ? "archived" : "accepted"),
+            name: "Имя заявителя [тест]_*",
+            accepted: true,
+            clientEntryId: entryId,
+            user: makeUser({
+              _id: userId,
+              name: "Неподтверждённое имя клиента",
+            }),
+          }
+          const h = harness(
+            t,
+            (c, path) => {
+              assert.equal(c.method, "get")
+              if (path === "/therapy-requests") return ok([row])
+              assert.equal(path, "/therapy-requests/" + requestId)
+              return ok({ ...row, clientEntryId: changed ? second : entryId })
+            },
+            [ROLES.ADMIN]
+          )
+          await h.send(
+            "/menu",
+            "Заявки",
+            archived ? "Архив" : "Принятые заявки"
+          )
+          await h.click("row0")
+          await h.click(action)
+          const details = archived ? h.screen() : h.screen(h.screen().id - 1)
+          assert.match(
+            details.rawText,
+            /^(?:В архив|Восстановить)\?\r\n\r\n\*Заявка\*: Имя заявителя/
+          )
+          assert.ok(
+            details.rawText.includes(
+              String.raw`*Заявка*: Имя заявителя \[тест\]\_\*`
+            )
+          )
+          assert.match(details.rawText, /\*Карточка клиента\*: /)
+          assert.match(details.rawText, /\*Дата заявки\*: /)
+          assert.match(details.rawText, /\*Психолог\*: Psy One/)
+          assert.match(details.text, /Заявка: Имя заявителя/)
+          assert.match(details.text, /Психолог: Psy One/)
+          assert.match(details.text, /Дата заявки: 02\.12\.2026/)
+          assert.ok(details.text.toLowerCase().includes(entryId.toLowerCase()))
+          assert.doesNotMatch(
+            details.text,
+            /Неподтверждённое имя клиента|^Клиент:|PRIVATE_ARCHIVE/m
+          )
+          if (!archived) await h.click("skip")
+          changed = true
+          await h.click(archived ? "confirmTransition" : "finish")
+          assert.match(h.messages(), /изменил/)
+          assert.equal(h.writes().length, 0)
+        }
+      )
+    }
+
+    it("does not substitute a different request when OPENING_BUSY names another transition", async (t) => {
+      const row = request(requestId, "accepted")
+      const h = harness(
+        t,
+        (c, path) => {
+          if (c.method === "post")
+            return rejectHttp(c, 409, {
+              statusCode: 409,
+              code: "OPENING_BUSY",
+              targetId: requestId,
+              resumeRequestId: second,
+              resumeAction: "archive",
+              comment: archiveComment,
+            })
+          if (path === "/therapy-requests") return ok([row])
+          assert.equal(path, "/therapy-requests/" + requestId)
+          return ok(row)
+        },
+        [ROLES.ADMIN]
+      )
+      await h.send("/menu", "Заявки", "Принятые заявки")
+      await h.click("row0")
+      await h.click("archive")
+      await h.click("skip")
+      await h.click("finish")
+      assert.match(h.screen().text, /не удалось подтвердить/)
+      assert.doesNotMatch(h.screen().text, /PRIVATE_ARCHIVE/)
+      assert.ok(
+        h
+          .screen()
+          .buttons.every((button) => !button.text.startsWith("Повторить"))
+      )
+      await h.click("back")
+      assert.equal(h.writes().length, 1)
+      assert.ok(h.calls().every((call) => !call.url?.includes(second)))
+    })
+
+    it("separates a restored pair's history, the person's form defaults and fresh cumulative hours", async (t) => {
+      const exact = makeTherapySession({
+        _id: "5".repeat(24),
+        client: user,
+        psychologist: profile,
+        clientEntryId: entryId,
+        descr: "Записанная встреча",
+        dateTime: Date.parse("2025-11-01T10:00:00Z"),
+        price: { value: 184, currency: CURRENCIES.GEL },
+        commission: { value: 37, currency: CURRENCIES.GEL },
+      })
+      const legacy = makeTherapySession({
+        _id: "6".repeat(24),
+        client: user,
+        psychologist: profile,
+        therapyRequest: makeTherapyRequest({ _id: requestId }),
+        descr: "Старая встреча по заявке",
+        dateTime: Date.parse("2025-11-02T10:00:00Z"),
+      })
+      const previousPrices = [
+        makeTherapySession({
+          client: user,
+          psychologist: profile,
+          createdAt: "2025-11-01T10:00:00Z",
+          price: { value: 110, currency: CURRENCIES.GEL },
+        }),
+        makeTherapySession({
+          client: user,
+          psychologist: profile,
+          clientEntryId: second,
+          createdAt: "2025-11-03T10:00:00Z",
+          duration: 90,
+          price: { value: 173, currency: CURRENCIES.USD },
+        }),
+        makeTherapySession({
+          client: user,
+          psychologist: makePsychologist({ _id: otherOwner }),
+          createdAt: "2025-11-04T10:00:00Z",
+          duration: 120,
+          price: { value: 987, currency: CURRENCIES.EUR },
+        }),
+      ]
+      const detailPath = clientsPath + "/" + entryId
+      const defaultsPath = "/therapy-sessions/psychologist/me/client/" + userId
+      const writes: AddTherapySessionDto[] = []
+      let archived = true
+      let personHours = 8.5
+      const h = harness(t, (c, path) => {
+        if (c.method === "post" && path === detailPath + "/restore") {
+          archived = false
+          return ok({ ...receipt, status: "accepted" })
+        }
+        if (c.method === "post" && path === "/therapy-sessions/me") {
+          const body = JSON.parse(c.data) as AddTherapySessionDto
+          assert.equal(archived, false)
+          writes.push(body)
+          personHours += body.duration / 60
+          return {
+            status: 201,
+            data: { ...body, _id: "7".repeat(24), psychologist: ownerId },
+          }
+        }
+        const row = {
+          ...card(entryId, archived ? "archived" : "active"),
+          therapyRequestId: requestId,
+          therapyRequest: { _id: requestId, createdAt: instant },
+          expectedVersion: archived ? version : altVersion,
+          sessions: [exact, legacy].map(({ _id, dateTime, duration }) => ({
+            _id,
+            dateTime,
+            duration,
+          })),
+          personHours,
+        }
+        if (path === clientsPath)
+          return ok(archived === (c.params?.status === "archived") ? [row] : [])
+        if (path === detailPath) return ok(row)
+        if (path === defaultsPath) return ok(previousPrices)
+        if (path === "/therapy-sessions/" + exact._id) return ok(exact)
+        if (path === "/therapy-sessions/" + legacy._id) return ok(legacy)
+        throw new Error("Unexpected route")
+      })
+      await h.send("/menu", "Мои клиенты", "Архив")
+      await h.click("row0")
+      assert.match(h.screen().text, /Сессии в карточке: 2/)
+      assert.ok(h.screen().buttons.every((b) => b.text !== "Добавить сессию"))
+      await h.click("action0")
+      assert.equal(h.screen().items.length, 2)
+      const sessionListId = h.screen().id
+      await h.click("session1")
+      assert.match(h.messages(), /цена[^\n]*184 gel/i)
+      assert.match(h.messages(), /комиссия[^\n]*37 gel/i)
+      await h.click("back")
+      await h.click("session0")
+      assert.match(h.messages(), /Старая встреча по заявке/)
+      assert.equal(
+        h.calls().filter((c) => c.url?.endsWith(defaultsPath)).length,
+        0
+      )
+      await h.click("back")
+      await h.click("back")
+      assert.ok(!h.deletedMessages().includes(sessionListId))
+      assert.ok(
+        !h
+          .editedMessages()
+          .some((payload) => payload.message_id === sessionListId)
+      )
+      await h.click("restore")
+      await h.click("confirmTransition")
+      assert.match(h.screen().text, /Список клиентов/)
+      await h.click("row0")
+      assert.ok(h.screen().buttons.some((b) => b.text === "В архив"))
+      await h.click("action1")
+      await h.pickPastDate()
+      await h.send("Пропущенная встреча", "один час", CURRENCIES.GEL)
+      personHours = 9.5
+      await h.send("100")
+      await h.click("row0")
+      await h.click("action1")
+      await h.pickPastDate()
+      await h.send("Следующая встреча", "валюта >", "цена >", "230")
+      assert.deepEqual(
+        writes.map(({ duration }) => duration),
+        [60, 90]
+      )
+      assert.deepEqual(
+        writes.map(
+          ({
+            client,
+            clientEntryId,
+            therapyRequest,
+            dateTime,
+            commission,
+          }) => ({
+            client,
+            clientEntryId,
+            therapyRequest,
+            dateTime,
+            commission,
+          })
+        ),
+        [
+          {
+            client: userId,
+            clientEntryId: entryId,
+            therapyRequest: requestId,
+            dateTime: parseRuDate("01.12.2025"),
+            commission: { value: 25, currency: CURRENCIES.GEL },
+          },
+          {
+            client: userId,
+            clientEntryId: entryId,
+            therapyRequest: requestId,
+            dateTime: parseRuDate("01.12.2025"),
+            commission: { value: 0, currency: CURRENCIES.USD },
+          },
+        ]
+      )
+      assert.equal(h.writes().length, 3)
+    })
+
+    for (const [minutes, price, commission, duration = 120] of [
+      [480, 120, 60],
+      [550, 40.8, 17, 60],
+      [500, 120, 50],
+      [500.5, 120, 49],
+      [599, 480, 2],
+      [599.5, 480, 1],
+      [600, 480, 0],
+      [601, 480, 0],
+    ]) {
+      it(
+        "calculates the commission from " + minutes + " historical minutes",
+        async (t) => {
+          const row = { ...card(entryId), personHours: minutes / 60 }
+          const h = harness(t, (c, path) => {
+            if (c.method === "post") {
+              const body = JSON.parse(c.data)
+              return { status: 201, data: { ...body, _id: requestId } }
+            }
+            if (path === clientsPath) return ok([row])
+            if (path === clientsPath + "/" + entryId) return ok(row)
+            return ok([])
+          })
+          await h.send("/menu", "Мои клиенты", "Список клиентов")
+          await h.click("row0")
+          await h.send("Добавить сессию")
+          await h.pickPastDate()
+          await h.send(
+            "Исторический пример",
+            duration === 60 ? "один час" : "два часа",
+            CURRENCIES.GEL,
+            String(price)
+          )
+          assert.equal(h.writes().length, 1)
+          const body = h.writes()[0].data as AddTherapySessionDto
+          assert.equal(body.duration, duration)
+          assert.deepEqual(body.commission, {
+            value: commission,
+            currency: CURRENCIES.GEL,
+          })
+        }
+      )
+    }
+
+    it("matches an independent integer reference across prices, rounding boundaries and durations", () => {
+      // History in hundredths of a minute, prices in thousandths of a currency
+      // unit. The reference compares thresholds by multiplication.
+      let cases = 0
+      for (const duration of [60, 90, 120]) {
+        for (const minutes of [
+          0, 48000, 50000, 50050, 54999, 55000, 55001, 55555, 59999, 60000,
+          60001, 72212,
+        ]) {
+          for (const price of [
+            0, 1999, 2000, 2001, 40799, 40800, 40801, 72031, 120000, 479999,
+            480000, 480001,
+          ]) {
+            const left = Math.min(duration * 100, Math.max(0, 60000 - minutes))
+            const payoutHundredThousandths = price * left
+            const unitThreshold = 2 * duration * 100 * 1000
+            let expected = 0
+            while ((expected + 1) * unitThreshold <= payoutHundredThousandths)
+              expected++
+            assert.equal(
+              calculateSessionCommission(
+                minutes / 100 / 60,
+                duration,
+                price / 1000
+              ),
+              expected,
+              JSON.stringify({ minutes, duration, price })
+            )
+            cases++
+          }
+        }
+      }
+      assert.equal(cases, 432)
+      assert.equal(
+        calculateSessionCommission(550 / 60, 60, 40.79999999999999),
+        16
+      )
+      assert.equal(
+        calculateSessionCommission(550 / 60, 60, 40.80000000000001),
+        17
+      )
+      assert.equal(calculateSessionCommission(0, 60, -0.001), -1)
+    })
+
+    for (const raw of [
+      "40,80",
+      "40.80abc",
+      "40.800000000000001",
+      "1e-400",
+      "Infinity",
+    ]) {
+      it(
+        "rejects price input that cannot be sent unchanged: " + raw,
+        async (t) => {
+          const row = card(entryId)
+          const h = harness(t, (c, path) => {
+            assert.equal(c.method, "get")
+            return ok(
+              path === clientsPath
+                ? [row]
+                : path === clientsPath + "/" + entryId
+                ? row
+                : []
+            )
+          })
+          await h.send("/menu", "Мои клиенты", "Список клиентов")
+          await h.click("row0")
+          await h.send("Добавить сессию")
+          await h.pickPastDate()
+          await h.send("Сессия", "один час", CURRENCIES.GEL, raw)
+          assert.match(h.messages(), /Введите цену числом/)
+          assert.deepEqual(h.writes(), [])
+        }
+      )
+    }
+
+    it("withholds a historical session whose request link changed after the card was read", async (t) => {
+      const sessionId = "8".repeat(24)
+      const detail = {
+        ...card(entryId),
+        therapyRequestId: requestId,
+        therapyRequest: { _id: requestId, createdAt: instant },
+        sessions: [{ _id: sessionId, dateTime: Date.parse(instant) }],
+      }
+      const h = harness(t, (c, path) => {
+        assert.equal(c.method, "get")
+        if (path === clientsPath) return ok([detail])
+        if (path === clientsPath + "/" + entryId) return ok(detail)
+        assert.equal(path, "/therapy-sessions/" + sessionId)
+        return ok(
+          makeTherapySession({
+            _id: sessionId,
+            client: user,
+            psychologist: profile,
+            descr: "SESSION_NO_LONGER_LINKED",
+          })
+        )
+      })
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      await h.click("action0")
+      await h.click("session0")
+      assert.match(h.messages(), /Сессия недоступна/)
+      assert.doesNotMatch(h.messages(), /SESSION_NO_LONGER_LINKED/)
+    })
+
+    it("refuses backdated submission from a form opened before the exact card was archived", async (t) => {
+      let archived = false
+      const h = harness(t, (c, path) => {
+        assert.equal(c.method, "get")
+        if (path.startsWith("/therapy-sessions/psychologist/me/client/"))
+          return ok([])
+        const row = card(second, archived ? "archived" : "active")
+        if (path === clientsPath)
+          return ok(archived ? [card(entryId)] : [row, card(entryId)])
+        assert.equal(path, clientsPath + "/" + second)
+        return ok(row)
+      })
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row1")
+      await h.click("action0")
+      await h.pickPastDate()
+      await h.send("Пропущенная встреча", "один час", CURRENCIES.GEL)
+      archived = true
+      await h.send("100")
+      assert.equal(h.writes().length, 0)
+      assert.match(h.messages(), /Карточка перемещена в архив/)
+      assert.equal(h.screen().items.length, 1)
+    })
+
+    for (const change of [
+      "different version",
+      "already restored",
+      "missing",
+      "forbidden",
+      "actions withdrawn",
+      "API conflict",
+    ] as const) {
+      it("refreshes stale restore confirmation on " + change, async (t) => {
+        let changed = false
+        const h = harness(t, (c, path) => {
+          if (c.method === "post") {
+            assert.equal(change, "API conflict")
+            return rejectHttp(c, 409, {
+              statusCode: 409,
+              code: "VERSION_STALE",
+              comment: archiveComment,
+            })
+          }
+          if (path === clientsPath)
+            return ok(changed ? [] : [card(entryId, "archived")])
+          if (changed && change === "missing")
+            return rejectHttp(c, 404, { message: archiveComment })
+          if (changed && change === "forbidden")
+            return rejectHttp(c, 403, { message: archiveComment })
+          const row = card(
+            entryId,
+            changed && change === "already restored" ? "active" : "archived"
+          )
+          if (changed && change === "different version")
+            row.expectedVersion = altVersion
+          if (changed && change === "actions withdrawn")
+            return ok({
+              ...row,
+              allowedActions: [],
+              history: undefined,
+              archive: undefined,
+            })
+          return ok(row)
+        })
+        await h.send("/menu", "Мои клиенты", "Архив")
+        await h.click("row0")
+        await h.click("restore")
+        changed = true
+        await h.click("confirmTransition")
+        assert.equal(h.writes().length, change === "API conflict" ? 1 : 0)
+        assert.match(h.messages(), /изменил|не найдена|ограничен/)
+        assert.doesNotMatch(h.screen().text, /PRIVATE_ARCHIVE/)
+        assert.match(h.screen().text, /Список пуст/)
+      })
+    }
+  }
+)

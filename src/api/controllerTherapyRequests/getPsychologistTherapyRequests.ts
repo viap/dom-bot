@@ -1,18 +1,18 @@
+import { courseOk, courseRows } from "@/api/common/courseResponse"
 import { currentUserAlias } from "@/common/consts/currentUserAlias"
-import { TherapyRequestDto } from "@/common/dto/therapyRequest.dto"
+import type { RequestQueueFilter, RequestRow } from "@/common/dto/course.dto"
 import { MyContext } from "@/common/types/myContext"
-import { ObjectWithPrimitiveValues } from "@/common/types/objectWithPrimitiveValues"
 import { getRequest } from "../common/getRequest"
 import { API_PATHS } from "../consts/apiPaths"
 
 export async function getPsychologistTherapyRequests(
   ctx: MyContext,
-  params?: ObjectWithPrimitiveValues,
+  params?: RequestQueueFilter,
   psychologistId: string = currentUserAlias
-): Promise<Array<TherapyRequestDto>> {
-  return getRequest(
+): Promise<RequestRow[]> {
+  return getRequest<RequestRow[]>(
     ctx,
     API_PATHS.therapyRequests.forPsychologist(psychologistId),
-    { params }
-  )
+    { ...courseOk, params }
+  ).then(courseRows)
 }

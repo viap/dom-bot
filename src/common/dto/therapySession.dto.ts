@@ -14,6 +14,7 @@ export type TherapySessionDto = {
 
   client: UserDto
   psychologist: PsychologistDto
+  clientEntryId?: string
   therapyRequest?: TherapyRequestDto
 
   descr: string
@@ -21,4 +22,15 @@ export type TherapySessionDto = {
 
   price: PriceDto
   commission: PriceDto
+}
+
+export type SavedTherapySessionDto = Omit<
+  TherapySessionDto,
+  "client" | "psychologist" | "therapyRequest" | "commission"
+> & {
+  client: string
+  psychologist: string
+  clientEntryId: string
+  therapyRequest?: string | null
+  commission?: PriceDto
 }
