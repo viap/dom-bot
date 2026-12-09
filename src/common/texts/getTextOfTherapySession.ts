@@ -5,16 +5,19 @@ import { getTextOfData } from "@/common/utils/getTextOfData"
 export function getTextOfTherapySession(
   session: Pick<
     SavedTherapySessionDto,
-    "descr" | "dateTime" | "duration" | "price" | "commission"
-  >,
+    "descr" | "duration" | "price" | "commission"
+  > & { dateTime: number | null },
   title = "",
   separator?: string
 ): string {
+  const date = new Date(session.dateTime ?? NaN)
   return getTextOfData(
     title,
     {
       descr: session.descr,
-      date: getLocalDateString(session.dateTime),
+      date: Number.isFinite(date.getTime())
+        ? getLocalDateString(date.toISOString())
+        : "не указана",
       duration: session.duration,
       price: [session.price.value, session.price.currency].join(" "),
       commission: session.commission

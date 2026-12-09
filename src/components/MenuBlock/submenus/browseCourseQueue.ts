@@ -1,7 +1,10 @@
 import { distinctCourseLabels } from "@/common/utils/courseSelectionLabel"
 import { getLocalTimeString } from "@/common/utils/getLocalTimeString"
 import { safeCourseExternal } from "@/api/common/courseOutcome"
-import { getTherapySession } from "@/api/controllerTherapySessions/getTherapySessions"
+import {
+  getClientSessionHistory,
+  getTherapySession,
+} from "@/api/controllerTherapySessions/getTherapySessions"
 import { oneDayInMilliseconds } from "@/common/consts/oneDayInMilliseconds"
 import type { RequestQueueFilter } from "@/common/dto/course.dto"
 import { getTextOfTherapySession } from "@/common/texts/getTextOfTherapySession"
@@ -70,6 +73,8 @@ export async function loadCourseMenu(
   ]
   if (!selection)
     return message("Карточка недоступна. Требуется проверка администратором.")
+  if (submenu === SUBMENU_TYPES.COURSE_SESSIONS)
+    return loadClientSessions(conversation, ctx, selection)
   if (
     submenu === SUBMENU_TYPES.COURSE_SESSION &&
     typeof sessionOrHistoryIndex === "string"
@@ -131,41 +136,6 @@ export async function loadCourseMenu(
       retainedContent: event.retainedContent,
     }
   }
-  if (submenu === SUBMENU_TYPES.COURSE_SESSIONS) {
-    const sessions = sessionRows(items)
-    if (!sessions.length)
-      return {
-        ...message("В карточке пока нет сессий."),
-        retainedContent: true,
-      }
-    const newestFirst = [...sessions].sort((a, b) => b.dateTime - a.dateTime)
-    const labels = distinctCourseLabels(
-      newestFirst.map((row) => {
-        const date = new Date(row.dateTime)
-        if (!Number.isFinite(date.getTime()))
-          return { id: row._id, label: "Сессия без даты" }
-        const timestamp = date.toISOString()
-        const label = "Сессия от " + getLocalDateString(timestamp)
-        return {
-          id: row._id,
-          label,
-          detailedLabel: label + " в " + getLocalTimeString(timestamp),
-        }
-      })
-    )
-    return {
-      retainedContent: true,
-      items: newestFirst.map((row, index) => ({
-        key: row._id,
-        name: labels[index],
-        submenu: SUBMENU_TYPES.COURSE_SESSION,
-        privateContent: true,
-        options: { columns: 1, withSearch: false },
-        props: [selection, row._id],
-      })),
-    }
-  }
-
   const cardItems = items.map((item): PartialMenuBlockItemsProps => {
     if (item.submenu === SUBMENU_TYPES.PSYCHOLOGIST_CLIENT_THERAPY_SESSIONS)
       return {
@@ -228,14 +198,61 @@ export async function loadCourseMenu(
   return { content: text, items: cardItems, retainedContent }
 }
 
-function sessionRows(items: PartialMenuBlockItemsProps[]) {
-  return (items.find(
-    (item) =>
-      item.submenu === SUBMENU_TYPES.PSYCHOLOGIST_CLIENT_THERAPY_SESSIONS
-  )?.props?.[1] ?? []) as {
-    _id: string
-    dateTime: number
-  }[]
+function canReadClientSessions(ctx: MyContext, selection: CourseSelection) {
+  return (
+    selection.scope === SUBMENU_TYPES.PSYCHOLOGIST_CLIENTS &&
+    !!selection.ownerId &&
+    idOrNull(ctx.session.psychologist?._id) === selection.ownerId &&
+    canReadCourseQueue(ctx, selection.scope)
+  )
+}
+
+async function loadClientSessions(
+  conversation: Conversation<MyContext>,
+  ctx: MyContext,
+  selection: CourseSelection
+): Promise<CourseMenu> {
+  const { userId } = selection
+  if (!userId || !canReadClientSessions(ctx, selection))
+    return message("Доступ к сессиям ограничен.")
+  const result = await safeCourseExternal(conversation, "read", () =>
+    getClientSessionHistory(ctx, userId)
+  )
+  if (result.kind !== "success") return message(courseReadError(result))
+  const sessions = result.value
+  if (!sessions.length)
+    return {
+      ...message("У клиента пока нет сессий."),
+      retainedContent: true,
+    }
+  const newestFirst = [...sessions].sort(
+    (a, b) => (b.dateTime ?? -Infinity) - (a.dateTime ?? -Infinity)
+  )
+  const labels = distinctCourseLabels(
+    newestFirst.map((row) => {
+      const date = new Date(row.dateTime ?? NaN)
+      if (!Number.isFinite(date.getTime()))
+        return { id: row._id, label: "Сессия без даты" }
+      const timestamp = date.toISOString()
+      const label = "Сессия от " + getLocalDateString(timestamp)
+      return {
+        id: row._id,
+        label,
+        detailedLabel: label + " в " + getLocalTimeString(timestamp),
+      }
+    })
+  )
+  return {
+    retainedContent: true,
+    items: newestFirst.map((row, index) => ({
+      key: row._id,
+      name: labels[index],
+      submenu: SUBMENU_TYPES.COURSE_SESSION,
+      privateContent: true,
+      options: { columns: 1, withSearch: false },
+      props: [selection, row._id],
+    })),
+  }
 }
 
 function sessionForm(
@@ -279,6 +296,8 @@ async function loadCourseSession(
   selection: CourseSelection,
   sessionId: string
 ): Promise<CourseMenu> {
+  if (!selection.userId || !canReadClientSessions(ctx, selection))
+    return message("Доступ к сессиям ограничен.")
   const checkSession = async (current: MyContext) => {
     const result = await readSelectedCourse(
       conversation,
@@ -292,38 +311,41 @@ async function loadCourseSession(
     if ("message" in result) return result.message
     if (!result.value) return "Сессия недоступна в этой карточке."
   }
-  const unavailable = await checkSession(ctx)
-  if (unavailable) return message(unavailable)
   const result = await safeCourseExternal(conversation, "read", async () => {
     const session = await getTherapySession(ctx, sessionId)
     if (
       !session ||
       idOrNull(session._id) !== idOrNull(sessionId) ||
       idOrNull(session.client?._id) !== selection.userId ||
-      idOrNull(session.psychologist?._id) !== selection.ownerId ||
-      (session.clientEntryId != null
-        ? idOrNull(session.clientEntryId) !== idOrNull(selection.id)
-        : !selection.linkedId ||
-          idOrNull(session.therapyRequest?._id) !== selection.linkedId)
+      idOrNull(session.psychologist?._id) !== selection.ownerId
     )
       return null
     const { _id, createdAt, dateTime, descr, duration, price, commission } =
       session
-    return { _id, createdAt, dateTime, descr, duration, price, commission }
+    const inSelectedCourse =
+      session.clientEntryId != null
+        ? idOrNull(session.clientEntryId) === idOrNull(selection.id)
+        : !!selection.linkedId &&
+          idOrNull(session.therapyRequest?._id) === selection.linkedId
+    return {
+      session: { _id, createdAt, dateTime, descr, duration, price, commission },
+      inSelectedCourse,
+    }
   })
   if (result.kind !== "success" || !result.value)
     return message("Сессия недоступна.")
-  const session = result.value
-  const date = new Date(session.dateTime)
+  const { session, inSelectedCourse } = result.value
+  const date = new Date(session.dateTime ?? NaN)
   const deleteLabel = Number.isFinite(date.getTime())
     ? "Удалить сессию от " + getLocalDateString(date.toISOString())
     : "Удалить сессию"
   const recent =
     (await conversation.now()) - Date.parse(session.createdAt) <
     7 * oneDayInMilliseconds
+  const canDelete = recent && inSelectedCourse && !(await checkSession(ctx))
   return {
     content: getTextOfTherapySession(session),
-    items: recent
+    items: canDelete
       ? [
           {
             name: deleteLabel,
