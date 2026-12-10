@@ -43,5 +43,9 @@ export class DbConnection {
 }
 
 export const getSessions = (connection: mongoose.Connection) => {
-  return connection.db.collection<MongoStorage.ISession>("sessions")
+  const database = connection.db
+  if (!database) {
+    throw new Error("MongoDB database has not been initialized")
+  }
+  return database.collection<MongoStorage.ISession>("sessions")
 }

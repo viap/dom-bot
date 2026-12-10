@@ -50,7 +50,7 @@
     "extensionless": "^1.9.9",
     "grammy": "^1.19.2",
     "jwt-decode": "^4.0.0",
-    "mongoose": "^7.0.1",
+    "mongoose": "9.13.4",
     "socket.io-client": "^4.7.2",
     "telegram-inline-calendar": "^2.1.0"
   }
