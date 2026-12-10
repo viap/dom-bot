@@ -17,6 +17,7 @@ import { MyContext } from "@/common/types/myContext"
 import { SessionData } from "@/common/types/sessionData"
 import { withMockedApiClient } from "../helpers/apiClientMock"
 import { MENU_ITEM_TYPES } from "@/components/MenuBlock/enums/menuItemTypes"
+import { getSessions } from "@/services/db/connectDB"
 import {
   createMongoIntegrationConnection,
   getMongoIntegrationConfig,
@@ -42,15 +43,14 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
 
   after(async () => {
     if (connection) {
-      await connection.db.collection("sessions").deleteMany({})
+      await getSessions(connection).deleteMany({})
       await connection.close()
     }
   })
 
   it("creates, reads, updates, and deletes sessions", async () => {
     assert.ok(connection)
-    const collection =
-      connection.db.collection<MongoStorage.ISession>("sessions")
+    const collection = getSessions(connection)
     const adapter = new MongoStorage.MongoDBAdapter<SessionData>({ collection })
 
     await adapter.write("101/201", {
@@ -73,8 +73,7 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
 
   it("persists sessions across adapter instances and isolates users/chats", async () => {
     assert.ok(connection)
-    const collection =
-      connection.db.collection<MongoStorage.ISession>("sessions")
+    const collection = getSessions(connection)
     const firstAdapter = new MongoStorage.MongoDBAdapter<SessionData>({
       collection,
     })
@@ -99,8 +98,7 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
 
   it("persists an active application reply selection across adapter recreation", async () => {
     assert.ok(connection)
-    const collection =
-      connection.db.collection<MongoStorage.ISession>("sessions")
+    const collection = getSessions(connection)
     const firstAdapter = new MongoStorage.MongoDBAdapter<SessionData>({
       collection,
     })
@@ -129,8 +127,7 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
 
   it("submits the exact confirmed form after recreating the Bot and Mongo adapter", async (t) => {
     assert.ok(connection)
-    const collection =
-      connection.db.collection<MongoStorage.ISession>("sessions")
+    const collection = getSessions(connection)
     const firstAdapter = new MongoStorage.MongoDBAdapter<SessionData>({
       collection,
     })
@@ -221,8 +218,7 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
 
   it("resolves a reply keyboard selection from Mongo replay to its original row after a Bot restart", async (t) => {
     assert.ok(connection)
-    const collection =
-      connection.db.collection<MongoStorage.ISession>("sessions")
+    const collection = getSessions(connection)
     const firstAdapter = new MongoStorage.MongoDBAdapter<SessionData>({
       collection,
     })
@@ -342,8 +338,7 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
   ).entries()) {
     it("protects Mongo archive replay after " + scenario, async (t) => {
       assert.ok(connection)
-      const collection =
-        connection.db.collection<MongoStorage.ISession>("sessions")
+      const collection = getSessions(connection)
       const firstAdapter = new MongoStorage.MongoDBAdapter<SessionData>({
         collection,
       })
@@ -571,8 +566,7 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
 
   it("characterizes malformed stored data as adapter passthrough", async () => {
     assert.ok(connection)
-    const collection =
-      connection.db.collection<MongoStorage.ISession>("sessions")
+    const collection = getSessions(connection)
     const adapter = new MongoStorage.MongoDBAdapter<SessionData>({ collection })
 
     await collection.insertOne({
@@ -585,8 +579,7 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
 
   it("keeps cleared optional fields absent across adapter recreation", async () => {
     assert.ok(connection)
-    const collection =
-      connection.db.collection<MongoStorage.ISession>("sessions")
+    const collection = getSessions(connection)
     const firstAdapter = new MongoStorage.MongoDBAdapter<SessionData>({
       collection,
     })
@@ -614,8 +607,7 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
 
   it("recovers incompatible conversation history across Mongo adapter instances", async () => {
     assert.ok(connection)
-    const collection =
-      connection.db.collection<MongoStorage.ISession>("sessions")
+    const collection = getSessions(connection)
     await collection.deleteMany({})
     const authMiddleware: MiddlewareFn<MyContext> = async (ctx, next) => {
       const user = makeUser({ roles: [ROLES.USER] })
