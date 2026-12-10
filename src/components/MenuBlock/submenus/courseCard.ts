@@ -171,13 +171,15 @@ export function courseCard(
         )
     }
   } else if (detail.user) {
+    const courseSessionCount =
+      detail.caseCode === undefined ? detail.sessions.length : undefined
     lines.push(
       getTextOfData("", {
         Имя: snippet(detail.user.name, 160),
         Запрос: snippet(detail.therapyRequest?.descr),
         Описание: snippet(detail.descr),
-        "Сессии в карточке":
-          detail.caseCode === undefined ? detail.sessions.length : undefined,
+        "Сессии с клиентом": detail.personSessionCount,
+        "Сессии курса": courseSessionCount,
         "Часы курса":
           detail.caseCode === undefined
             ? Number(
@@ -203,15 +205,10 @@ export function courseCard(
         therapyRequest: { _id: detail.therapyRequest._id },
       }),
     } as ClientDto & { clientEntryId: string }
-    if (detail.caseCode === undefined && detail.sessions.length) {
-      // Preserve the existing session viewer. The detail supplies course membership.
+    if ((detail.personSessionCount ?? courseSessionCount ?? 0) > 0) {
       items.push({
         name: "Список сессий",
         submenu: SUBMENU_TYPES.PSYCHOLOGIST_CLIENT_THERAPY_SESSIONS,
-        props: [
-          client,
-          detail.sessions.map(({ _id, dateTime }) => ({ _id, dateTime })),
-        ],
       })
     }
     if (current && detail.caseCode === undefined) {

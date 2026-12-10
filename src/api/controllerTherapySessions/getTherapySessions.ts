@@ -5,6 +5,12 @@ import { currentUserAlias } from "@/common/consts/currentUserAlias"
 import { TherapySessionDto } from "@/common/dto/therapySession.dto"
 import { MyContext } from "@/common/types/myContext"
 
+type HistorySession = Omit<TherapySessionDto, "dateTime"> & {
+  dateTime: number | null
+}
+
+const historyView = { ...courseOk, params: { view: "history" } }
+
 export async function getTherapySessions(
   ctx: MyContext,
   psychologistId: string = currentUserAlias,
@@ -31,11 +37,29 @@ export async function getTherapySessions(
 export async function getTherapySession(
   ctx: MyContext,
   sessionId: string
-): Promise<TherapySessionDto | null> {
-  const result = await getRequest<TherapySessionDto | "" | null>(
+): Promise<HistorySession | null> {
+  const result = await getRequest<HistorySession | "" | null>(
     ctx,
     API_PATHS.therapySessions.one(requireCourseId(sessionId)),
-    courseOk
+    historyView
   )
   return result || null
+}
+
+export async function getClientSessionHistory(
+  ctx: MyContext,
+  clientId: string
+) {
+  const rows = await getRequest<Pick<HistorySession, "_id" | "dateTime">[]>(
+    ctx,
+    API_PATHS.therapySessions.forPsychologistWithClient(
+      currentUserAlias,
+      requireCourseId(clientId)
+    ),
+    historyView
+  )
+  return rows.map(({ _id, dateTime }) => ({
+    _id: requireCourseId(_id),
+    dateTime: Number.isFinite(dateTime) ? dateTime : null,
+  }))
 }
