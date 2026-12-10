@@ -7,6 +7,7 @@ import { createDomBot } from "@/createDomBot"
 import { CURRENCIES } from "@/common/enums/currencies"
 import { ROLES } from "@/common/enums/roles"
 import type { SessionData } from "@/common/types/sessionData"
+import { getLocalDateString } from "@/common/utils/getLocalDateString"
 import { getLocalTimeString } from "@/common/utils/getLocalTimeString"
 import { parseRuDate } from "@/common/utils/parseRuDate"
 import type { AddTherapySessionDto } from "@/api/dto/addTherapySession.dto"
@@ -45,6 +46,8 @@ const ok = (data: unknown) => ({ status: 200, data })
 const archiveComment = "PRIVATE_ARCHIVE [comment]_!"
 const olderComment = "PRIVATE_HISTORY"
 const clientsPath = "/psychologists/me/clients"
+const pairSessionsPath =
+  "/therapy-sessions/psychologist/me/client/" + userId.toLowerCase()
 const apiReceiptDate = "2026-12-01T10:00:00.000Z"
 const history = [
   { action: "archive", at: instant, by: userId, comment: olderComment },
@@ -972,16 +975,19 @@ describe(
       ]
       const row = {
         ...card(entryId),
+        personSessionCount: 3,
         sessions: sessions.map(({ _id, dateTime }) => ({ _id, dateTime })),
       }
       const h = harness(t, (c, path) => {
         if (c.method === "delete") return ok(true)
         if (path === clientsPath) return ok([row])
         if (path === clientsPath + "/" + entryId) return ok(row)
+        if (path === pairSessionsPath) return ok(row.sessions)
         return ok(sessions.find(({ _id }) => path.endsWith(_id)))
       })
       await h.send("/menu", "Мои клиенты", "Список клиентов")
       await h.click("row0")
+      assert.match(h.screen().text, /Сессии с клиентом: 3/)
       await h.click("action0")
       const prefix = "Сессия от 02.12.2026 в "
       assert.deepEqual(
@@ -998,6 +1004,113 @@ describe(
         h.writes().map(({ method, url }) => [method, new URL(url!).pathname]),
         [["delete", "/therapy-sessions/" + sessions[1]._id]]
       )
+    })
+
+    it("opens all seven unlinked sessions from an archived card without granting deletion", async (t) => {
+      const legacySessions = Array.from({ length: 7 }, (_, index) =>
+        makeTherapySession({
+          _id: (index + 1).toString().repeat(24),
+          client: user,
+          psychologist: profile,
+          therapyRequest: makeTherapyRequest({ _id: requestId }),
+          dateTime: Date.parse(instant) - index * 24 * 60 * 60 * 1000,
+          createdAt: new Date().toISOString(),
+          descr: "Историческая встреча " + (index + 1),
+        })
+      )
+      const archivedCard = {
+        ...card(entryId, "archived"),
+        personSessionCount: 7,
+      }
+      let mismatch: "client" | "psychologist" | undefined
+      const h = harness(t, (c, path) => {
+        if (path === clientsPath) return ok([archivedCard])
+        if (path === clientsPath + "/" + entryId) return ok(archivedCard)
+        if (path === pairSessionsPath) {
+          assert.equal(c.params?.view, "history")
+          return ok(
+            legacySessions.map(({ _id, dateTime }) => ({ _id, dateTime }))
+          )
+        }
+        const session = legacySessions.find(({ _id }) => path.endsWith(_id))
+        assert.ok(session)
+        if (mismatch)
+          return ok({
+            ...session,
+            [mismatch]: { ...session[mismatch], _id: otherOwner },
+            descr: "PRIVATE_OTHER_SESSION",
+          })
+        return ok(session)
+      })
+      await h.send("/menu", "Мои клиенты", "Архив")
+      await h.click("row0")
+      assert.match(h.screen().text, /Сессии с клиентом: 7/)
+      assert.match(h.screen().text, /Сессии курса: 0/)
+      assert.match(h.screen().text, /Часы курса: 0/)
+      assert.ok(h.screen().buttons.every((b) => b.text !== "Добавить сессию"))
+      await h.click("action0")
+      assert.equal(h.screen().items.length, 7)
+      assert.doesNotMatch(h.screen().text, /Историческая встреча/)
+      for (let index = 0; index < legacySessions.length; index++) {
+        await h.click("session" + index)
+        assert.ok(h.screen().text.includes(legacySessions[index].descr))
+        assert.ok(
+          h.screen().buttons.every((b) => !b.text.startsWith("Удалить"))
+        )
+        await h.click("back")
+      }
+      for (const field of ["client", "psychologist"] as const) {
+        mismatch = field
+        await h.click("session0")
+        assert.match(h.screen().text, /Сессия недоступна/)
+        assert.doesNotMatch(h.screen().text, /PRIVATE_OTHER_SESSION/)
+        await h.click("back")
+      }
+      assert.equal(h.writes().length, 0)
+    })
+
+    it("shows a stored epoch date and an unknown date consistently in list and detail", async (t) => {
+      const session = makeTherapySession({
+        _id: "2".repeat(24),
+        client: user,
+        psychologist: profile,
+        clientEntryId: entryId,
+        dateTime: 0,
+        createdAt: new Date().toISOString(),
+      })
+      const undated = { ...session, _id: "3".repeat(24), dateTime: null }
+      const rows = [undated, session].map(({ _id, dateTime }) => ({
+        _id,
+        dateTime,
+      }))
+      const row = { ...card(entryId), sessions: rows, personSessionCount: 2 }
+      const h = harness(t, (c, path) => {
+        if (path === clientsPath) return ok([row])
+        if (path === clientsPath + "/" + entryId) return ok(row)
+        assert.equal(c.params?.view, "history")
+        if (path === pairSessionsPath) return ok(rows)
+        if (path === "/therapy-sessions/" + session._id) return ok(session)
+        assert.equal(path, "/therapy-sessions/" + undated._id)
+        return ok(undated)
+      })
+      const epoch = getLocalDateString(new Date(0).toISOString())
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      await h.click("action0")
+      assert.deepEqual(
+        h.screen().items.map(({ text }) => text),
+        ["Сессия от " + epoch, "Сессия без даты"]
+      )
+      await h.click("session0")
+      assert.ok(h.screen().text.includes("дата: " + epoch))
+      await h.click("back")
+      await h.click("session1")
+      assert.match(h.screen().text, /дата: не указана/)
+      assert.deepEqual(
+        h.screen().items.map(({ text }) => text),
+        ["Удалить сессию"]
+      )
+      assert.equal(h.writes().length, 0)
     })
 
     for (const variant of ["removed", "readError"] as const) {
@@ -1026,6 +1139,7 @@ describe(
                 ? ok({ ...row, sessions: [] })
                 : rejectHttp(c, 503, {})
             }
+            if (path === pairSessionsPath) return ok(row.sessions)
             assert.equal(path, "/therapy-sessions/" + session._id)
             return ok(session)
           })
@@ -1055,7 +1169,15 @@ describe(
         ...card(entryId),
         sessions: [{ _id: requestId, dateTime: Date.parse(instant) }],
       }
-      const h = harness(t, (_c, path) => ok(path === clientsPath ? [row] : row))
+      const h = harness(t, (_c, path) =>
+        ok(
+          path === clientsPath
+            ? [row]
+            : path === pairSessionsPath
+            ? row.sessions
+            : row
+        )
+      )
       await h.send("/menu", "Мои клиенты", "Список клиентов")
       await h.click("row0")
       await h.click("action0")
@@ -1134,7 +1256,7 @@ describe(
       })
       await h.send("/menu", "Мои клиенты", "Список клиентов")
       await h.click("row1")
-      assert.match(h.screen().text, /Сессии в карточке: 1/)
+      assert.match(h.screen().text, /Сессии курса: 1/)
       assert.deepEqual(
         h
           .screen()
@@ -1600,7 +1722,6 @@ describe(
         }),
       ]
       const detailPath = clientsPath + "/" + entryId
-      const defaultsPath = "/therapy-sessions/psychologist/me/client/" + userId
       const writes: AddTherapySessionDto[] = []
       let archived = true
       let personHours = 8.5
@@ -1634,14 +1755,17 @@ describe(
         if (path === clientsPath)
           return ok(archived === (c.params?.status === "archived") ? [row] : [])
         if (path === detailPath) return ok(row)
-        if (path === defaultsPath) return ok(previousPrices)
+        if (path.toLowerCase() === pairSessionsPath)
+          return ok(
+            c.params?.view === "history" ? row.sessions : previousPrices
+          )
         if (path === "/therapy-sessions/" + exact._id) return ok(exact)
         if (path === "/therapy-sessions/" + legacy._id) return ok(legacy)
         throw new Error("Unexpected route")
       })
       await h.send("/menu", "Мои клиенты", "Архив")
       await h.click("row0")
-      assert.match(h.screen().text, /Сессии в карточке: 2/)
+      assert.match(h.screen().text, /Сессии курса: 2/)
       assert.ok(h.screen().buttons.every((b) => b.text !== "Добавить сессию"))
       await h.click("action0")
       assert.equal(h.screen().items.length, 2)
@@ -1653,7 +1777,11 @@ describe(
       await h.click("session0")
       assert.match(h.messages(), /Старая встреча по заявке/)
       assert.equal(
-        h.calls().filter((c) => c.url?.endsWith(defaultsPath)).length,
+        h
+          .calls()
+          .filter(
+            (c) => c.url?.toLowerCase().endsWith(pairSessionsPath) && !c.params
+          ).length,
         0
       )
       await h.click("back")
@@ -1838,7 +1966,7 @@ describe(
       )
     }
 
-    it("withholds a historical session whose request link changed after the card was read", async (t) => {
+    it("only allows viewing when a historical session's course link changed after the card was read", async (t) => {
       const sessionId = "8".repeat(24)
       const detail = {
         ...card(entryId),
@@ -1850,12 +1978,14 @@ describe(
         assert.equal(c.method, "get")
         if (path === clientsPath) return ok([detail])
         if (path === clientsPath + "/" + entryId) return ok(detail)
+        if (path === pairSessionsPath) return ok(detail.sessions)
         assert.equal(path, "/therapy-sessions/" + sessionId)
         return ok(
           makeTherapySession({
             _id: sessionId,
             client: user,
             psychologist: profile,
+            createdAt: new Date().toISOString(),
             descr: "SESSION_NO_LONGER_LINKED",
           })
         )
@@ -1864,8 +1994,8 @@ describe(
       await h.click("row0")
       await h.click("action0")
       await h.click("session0")
-      assert.match(h.messages(), /Сессия недоступна/)
-      assert.doesNotMatch(h.messages(), /SESSION_NO_LONGER_LINKED/)
+      assert.match(h.screen().text, /SESSION_NO_LONGER_LINKED/)
+      assert.ok(h.screen().buttons.every((b) => !b.text.startsWith("Удалить")))
     })
 
     it("refuses backdated submission from a form opened before the exact card was archived", async (t) => {

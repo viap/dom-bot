@@ -126,6 +126,14 @@ export function courseDetail<T extends ClientDetail | RequestDetail>(
       : "_id" in detail && sameId(detail._id, target.requestId))
   )
     return invalidResponse()
+  if (
+    personal &&
+    "personSessionCount" in detail &&
+    detail.personSessionCount !== undefined &&
+    (!Number.isSafeInteger(detail.personSessionCount) ||
+      detail.personSessionCount < 0)
+  )
+    return invalidResponse()
   for (const [field, child] of Object.entries(detail)) {
     if (field === "history" || field === "archive") continue
     if (privateCourseFields.has(field)) Reflect.deleteProperty(detail, field)

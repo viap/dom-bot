@@ -82,6 +82,7 @@ export type CourseSession = {
 
 export type ClientDetail = Omit<ClientDto, "user"> & {
   status: ClientStatus
+  personSessionCount?: number
 } & (
     | (HealthyDetail & {
         user: UserDto
