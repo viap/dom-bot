@@ -1,3 +1,4 @@
+import { getSessions } from "@/services/db/connectDB"
 import mongoose from "mongoose"
 
 export function getMongoIntegrationConfig():
@@ -28,7 +29,7 @@ export async function createMongoIntegrationConnection() {
     serverSelectionTimeoutMS: 5000,
   }).asPromise()
 
-  await connection.db.collection("sessions").deleteMany({})
+  await getSessions(connection).deleteMany({})
 
   return connection
 }
