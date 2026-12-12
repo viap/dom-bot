@@ -1,3 +1,4 @@
+import { isCourseId } from "@/api/common/courseResponse"
 import { BOT_COMMANDS } from "@/common/enums/botCommands"
 import { BOT_ERRORS } from "@/common/enums/botErrors"
 import { MyContext } from "@/common/types/myContext"
@@ -30,6 +31,19 @@ export async function handleCallbackData(
         await ctx.conversation.reenter(CONVERSATION_NAMES.TERMS_AGREEMENT)
         return true
     }
+  } else if (Array.isArray(data.requestCard)) {
+    const [requestId, revision] = data.requestCard
+    if (
+      data.requestCard.length !== 2 ||
+      !isCourseId(requestId) ||
+      typeof revision !== "number" ||
+      !Number.isSafeInteger(revision) ||
+      revision < 1
+    )
+      return false
+    ctx.session.menuDeepLink = { requestCard: { requestId, revision } }
+    await ctx.conversation.reenter(CONVERSATION_NAMES.SELECT_MENU_ITEM)
+    return true
   } else if (data.goTo) {
     switch (data.goTo) {
       case MENU_ITEM_TYPES.THERAPY_REQUESTS_NEW:

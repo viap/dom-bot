@@ -12,6 +12,11 @@ import { getPsychologistClients } from "@/api/controllerPsychologists/getPsychol
 import { getAllTherapyRequests } from "@/api/controllerTherapyRequests/getAllTherapyRequests"
 import { getPsychologistTherapyRequests } from "@/api/controllerTherapyRequests/getPsychologistTherapyRequests"
 import { getTherapyRequest } from "@/api/controllerTherapyRequests/getTherapyRequest"
+import {
+  getLinkedTherapyRequest,
+  isHandoffSelection,
+} from "@/api/controllerTherapyRequests/linkedTherapyRequest"
+import type { HandoffSelection } from "@/common/dto/therapyRequest.dto"
 import { currentUserAlias } from "@/common/consts/currentUserAlias"
 import type {
   ClientDetail,
@@ -41,6 +46,7 @@ export type CourseSelection = {
   version?: string
   caseCode?: string
   requestActionDate?: string
+  handoff?: HandoffSelection
 }
 
 export const idOrNull = (id: unknown) =>
@@ -139,6 +145,7 @@ export async function loadCourseQueue(
             userId: idOrNull(row.user._id),
             status: row.status,
             version: row.expectedVersion,
+            handoff: undefined,
             caseCode:
               row.caseCode ??
               (row.acceptancePending ? "ACCEPTANCE_PENDING" : undefined),
@@ -153,11 +160,16 @@ export async function loadCourseQueue(
           createdAt: row.createdAt,
           origin: "заявка " + (dateText(row.createdAt) ?? "без даты"),
           id: row._id,
-          ownerId: idOrNull(row.psychologist?._id),
+          ownerId: idOrNull(
+            row.handoffSelection?.owner ?? row.psychologist?._id
+          ),
           linkedId: idOrNull(row.clientEntryId),
           userId: null,
           status: row.status,
           version: row.expectedVersion,
+          handoff: isHandoffSelection(row.handoffSelection)
+            ? row.handoffSelection
+            : undefined,
           caseCode:
             row.caseCode ??
             (row.acceptancePending ? "ACCEPTANCE_PENDING" : undefined),
@@ -208,6 +220,7 @@ export async function loadCourseQueue(
               status: row.status,
               ...(isCourseVersion(row.version) ? { version: row.version } : {}),
               ...(row.caseCode ? { caseCode: row.caseCode } : {}),
+              ...(row.handoff ? { handoff: row.handoff } : {}),
               requestActionDate: requestActionDates?.get(id),
             }
           : null
@@ -225,6 +238,12 @@ export function courseReadError(error: CourseFailure, queue = false): string {
       if (!queue) return "Карточка не найдена. Откройте список заново."
       break
     case "conflict":
+      if (
+        error.code === "handoff_changed" ||
+        error.code === "handoff_busy" ||
+        error.code === "handoff_selection_required"
+      )
+        return "Назначение изменилось. Откройте список заявок заново."
       if (error.code === "VERSION_STALE")
         return "Версия карточки изменилась. Откройте её заново."
       if (error.code === "COURSE_ARCHIVED")
@@ -241,6 +260,16 @@ function changedSelection(
   detail: ClientDetail | RequestDetail
 ): string | undefined {
   const request = "_id" in detail ? detail : undefined
+  if (selection.handoff) {
+    const latest = request?.handoffSelection
+    if (
+      latest?.owner === selection.handoff.owner &&
+      latest.revision === selection.handoff.revision &&
+      detail.status === selection.status
+    )
+      return
+    return "Назначение изменилось. Откройте список заявок заново."
+  }
   const client = "_id" in detail ? undefined : detail
   const healthy = detail.caseCode === undefined
   const ownerId = healthy
@@ -316,6 +345,8 @@ export async function readCurrentCourse<T>(
     const detail =
       selection.scope === SUBMENU_TYPES.PSYCHOLOGIST_CLIENTS
         ? await getClientDetail(ctx, selection.id)
+        : selection.handoff
+        ? await getLinkedTherapyRequest(ctx, selection.id, selection.handoff)
         : await getTherapyRequest(ctx, selection.id)
     return project(detail)
   })

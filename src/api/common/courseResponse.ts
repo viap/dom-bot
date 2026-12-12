@@ -36,6 +36,9 @@ export function requireCourseId(value: string): string {
 }
 
 export const conflictCodes = [
+  "handoff_changed",
+  "handoff_busy",
+  "handoff_selection_required",
   "CHOICE_STALE",
   "VERSION_STALE",
   "CHOICE_CONFLICT",

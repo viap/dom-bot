@@ -71,8 +71,10 @@ function conflict(
     case "CHOICE_REQUIRED":
       if (
         !isCourseId(data.targetId) ||
-        path.toLowerCase() !==
-          `/therapy-requests/${data.targetId.toLowerCase()}/accept` ||
+        ![
+          `/therapy-requests/${data.targetId.toLowerCase()}/accept`,
+          `/therapy-requests/linked/${data.targetId.toLowerCase()}`,
+        ].includes(path.toLowerCase()) ||
         !isCourseVersion(data.expectedVersion) ||
         !Array.isArray(data.clientEntryIds) ||
         !data.clientEntryIds.length ||

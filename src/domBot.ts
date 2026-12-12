@@ -4,6 +4,8 @@ import { cwd } from "process"
 import { createDomBot } from "@/createDomBot"
 import { SessionData } from "@/common/types/sessionData"
 import { DbConnection, getSessions } from "@/services/db/connectDB"
+import NotificationListener from "@/components/NotificationListener/notificationListener"
+import { mongoAssignmentReports } from "@/components/NotificationListener/applicationAssignments"
 import {
   setDefaultBotCommands,
   startApplicationMessageListener,
@@ -25,7 +27,13 @@ const domBot = createDomBot({
 })
 
 await setDefaultBotCommands(domBot)
-await startNotificationListener(domBot, sessions)
+await startNotificationListener(domBot, sessions, (bot, storage) =>
+  NotificationListener.start(bot, storage, {
+    assignmentReports: mongoAssignmentReports(
+      connection.db!.collection("application_assignment_reports")
+    ),
+  })
+)
 startApplicationMessageListener(domBot)
 
 export default domBot
