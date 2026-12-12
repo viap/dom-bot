@@ -20,6 +20,12 @@ import { Api, Bot, InlineKeyboard, RawApi } from "grammy"
 import { jwtDecode } from "jwt-decode"
 import { io, Socket } from "socket.io-client"
 import { MENU_ITEM_TYPES } from "../MenuBlock/enums/menuItemTypes"
+import {
+  ApplicationAssignmentPoll,
+  assignmentCapability,
+  type AssignmentReportStore,
+  type AssignmentSession,
+} from "./applicationAssignments"
 
 type NotificationRecipient = { chatId: string; userId: string }
 type SocketFactory = typeof io
@@ -53,6 +59,9 @@ export default class NotificationListener {
     | undefined
   private static currentCycleSessionScans = 0
   private static cycleCandidates?: Array<NotificationRecipient>
+  private static cycleAssignmentSessions: AssignmentSession[] = []
+  private static assignmentPoll?: ApplicationAssignmentPoll
+  private static assignmentsSupported = false
   private static diagnostics = {
     cycles: 0,
     notifications: 0,
@@ -67,7 +76,11 @@ export default class NotificationListener {
   static async start(
     bot: Bot<MyContext, Api<RawApi>>,
     sessions: Collection<MongoStorage.ISession>,
-    params?: { pollingDelay?: number; socketFactory?: SocketFactory }
+    params?: {
+      pollingDelay?: number
+      socketFactory?: SocketFactory
+      assignmentReports?: AssignmentReportStore
+    }
   ) {
     if (NotificationListener.isStarted) {
       return
@@ -83,6 +96,16 @@ export default class NotificationListener {
 
     NotificationListener.bot = bot
     NotificationListener.sessions = sessions
+    if (params?.assignmentReports) {
+      // The general Bot API retries network failures. A claimed send must be attempted once.
+      const assignmentApi = new Api(bot.token, { timeoutSeconds: 20 })
+      NotificationListener.assignmentPoll = new ApplicationAssignmentPoll({
+        emit: NotificationListener.emitWithAck,
+        send: assignmentApi.sendMessage.bind(assignmentApi),
+        reports: params.assignmentReports,
+        isCurrent: NotificationListener.currentAssignmentSession,
+      })
+    }
     NotificationListener.pollingDelay = NotificationListener.getPollingDelay(
       params?.pollingDelay
     )
@@ -135,6 +158,8 @@ export default class NotificationListener {
     NotificationListener.isPolling = false
     delete NotificationListener.pollingOwner
     delete NotificationListener.pendingPollGeneration
+    delete NotificationListener.assignmentPoll
+    NotificationListener.assignmentsSupported = false
     NotificationListener.clearPollingTimeout()
 
     const socket = NotificationListener.socket
@@ -272,6 +297,7 @@ export default class NotificationListener {
       connectGeneration,
     }
     NotificationListener.currentCycleSessionScans = 0
+    NotificationListener.cycleAssignmentSessions = []
     delete NotificationListener.cycleCandidates
     const startedAt = Date.now()
     let notificationCount = 0
@@ -310,6 +336,20 @@ export default class NotificationListener {
             )
           }
         }
+      }
+      if (
+        NotificationListener.assignmentsSupported &&
+        NotificationListener.assignmentPoll &&
+        NotificationListener.shouldPoll(lifecycleGeneration, connectGeneration)
+      ) {
+        await NotificationListener.assignmentPoll.run(
+          NotificationListener.cycleAssignmentSessions,
+          () =>
+            NotificationListener.shouldPoll(
+              lifecycleGeneration,
+              connectGeneration
+            )
+        )
       }
     } catch (error) {
       if (
@@ -457,6 +497,16 @@ export default class NotificationListener {
             session.value.token
           )
 
+          if (
+            userId &&
+            NotificationListener.isPolling &&
+            NotificationListener.assignmentsSupported
+          ) {
+            NotificationListener.cycleAssignmentSessions.push({
+              userId,
+              telegramId: privateSession.telegramUserId,
+            })
+          }
           if (userId && !seenUserIds.has(userId)) {
             seenUserIds.add(userId)
             candidates.push({
@@ -474,6 +524,20 @@ export default class NotificationListener {
       NotificationListener.cycleCandidates = candidates
     }
     return candidates
+  }
+
+  private static async currentAssignmentSession(session: AssignmentSession) {
+    const { telegramId, userId } = session
+    const row = await NotificationListener.sessions.findOne({
+      key: `${telegramId}/${telegramId}`,
+    })
+    const token = (row?.value as SessionData | undefined)?.token
+    if (!token) return false
+    try {
+      return jwtDecode<TokenPayloadDto>(token).userId === userId
+    } catch {
+      return false
+    }
   }
 
   private static async getNotificationRecipient(
@@ -667,7 +731,10 @@ export default class NotificationListener {
     )
   }
 
-  private static async onInited() {
+  private static async onInited(payload?: { capabilities?: unknown }) {
+    NotificationListener.assignmentsSupported =
+      Array.isArray(payload?.capabilities) &&
+      payload.capabilities.includes(assignmentCapability)
     console.log("Notifications: inited")
   }
 
@@ -712,6 +779,7 @@ export default class NotificationListener {
     }
 
     NotificationListener.isConnected = false
+    NotificationListener.assignmentsSupported = false
     NotificationListener.connectGeneration += 1
     NotificationListener.isPolling = false
     delete NotificationListener.pollingOwner

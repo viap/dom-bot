@@ -3,7 +3,7 @@ import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
 import { PropType } from "@/api/type/propType"
 import { Conversation } from "@grammyjs/conversations"
 import { randomUUID } from "crypto"
-import { Keyboard } from "grammy"
+import { InlineKeyboard, Keyboard } from "grammy"
 // import { ClientDto } from "@/common/dto/client.dto"
 // import { TherapyRequestDto } from "@/common/dto/therapyRequest.dto"
 // import { TherapySessionDto } from "@/common/dto/therapySession.dto"
@@ -21,8 +21,12 @@ import { defaultRoles } from "./consts/defaultRoles"
 import { MENU_ITEM_TYPES } from "./enums/menuItemTypes"
 import { SUBMENU_TYPES } from "./enums/submenuTypes"
 import { trackCourseDetailMessage } from "@/common/utils/closeCourseDetailMessage"
-import { loadCourseMenu } from "./submenus/browseCourseQueue"
-import { isCourseQueue } from "./submenus/courseQueue"
+import { courseCardMenuItem, loadCourseMenu } from "./submenus/browseCourseQueue"
+import {
+  canReadCourseQueue,
+  idOrNull,
+  isCourseQueue,
+} from "./submenus/courseQueue"
 import {
   // getTherapySessionMenuItem,
   loadTherapySessionsMenuItems,
@@ -281,6 +285,7 @@ export default class MenuBlock {
       )
       items = course.items
       parent.content = course.content
+      parent.contentLink = course.contentLink
       parent.retainedContent = course.retainedContent
     }
 
@@ -386,9 +391,20 @@ export default class MenuBlock {
         )
       : itemContent.pop() || ReplyMarkup.escapeForParseModeV2("[ ... ]")
     if (!singleMessage) await this.printItemContent(itemContent)
-    const message = await this.ctx.reply(replyContentWithButtons, {
+    const navigationMarkup = {
       ...ReplyMarkup.keyboard(keyboard),
       ...ReplyMarkup.oneTime,
+    }
+    const contentLink = privateContent ? this.current.contentLink : undefined
+    const message = await this.ctx.reply(replyContentWithButtons, {
+      ...(contentLink
+        ? {
+            reply_markup: new InlineKeyboard().url(
+              contentLink.text,
+              contentLink.url
+            ),
+          }
+        : navigationMarkup),
       ...ReplyMarkup.parseModeV2,
     })
     if (privateContent) {
@@ -400,6 +416,8 @@ export default class MenuBlock {
         )
       })
     }
+    if (contentLink)
+      await this.ctx.reply("Действия с заявкой", navigationMarkup)
   }
 
   private async readMenuInput() {
@@ -442,12 +460,38 @@ export default class MenuBlock {
 
   async show(itemKey?: string) {
     const deepLink = await this.conversation.external(() => {
-      const key = this.ctx.session.menuDeepLink?.goTo
+      const link = this.ctx.session.menuDeepLink
       delete this.ctx.session.menuDeepLink
-      return key
+      return link
     })
 
-    this.selectItem(itemKey || deepLink, true)
+    if (!itemKey && deepLink && "requestCard" in deepLink) {
+      const scope = SUBMENU_TYPES.PSYCHOLOGIST_THERAPY_REQUESTS
+      const parent = this.findItem(MENU_ITEM_TYPES.THERAPY_REQUESTS_NEW)
+      const owner = idOrNull(this.ctx.session.psychologist?._id)
+      if (!parent || !owner || !canReadCourseQueue(this.ctx, scope)) {
+        await this.ctx.reply("Доступ к разделу или карточке ограничен.")
+        return
+      }
+      const { requestId, revision } = deepLink.requestCard
+      this.setCurrent(
+        MenuBlock.getPreparedMenu(
+          courseCardMenuItem("Заявка на консультацию", {
+            scope,
+            id: requestId,
+            ownerId: owner,
+            linkedId: null,
+            userId: null,
+            status: "pending",
+            handoff: { owner, revision },
+          }),
+          parent
+        )
+      )
+    } else {
+      const section = deepLink && "goTo" in deepLink ? deepLink.goTo : undefined
+      this.selectItem(itemKey || section, true)
+    }
 
     let keepGoing = true
     do {
