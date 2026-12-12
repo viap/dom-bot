@@ -6,6 +6,7 @@ import {
 import { safeExternal } from "@/common/utils/safeExternal"
 import { getAllPsychologists } from "@/api/controllerPsychologists/getAllPsychologists"
 import { updateTherapyRequest } from "@/api/controllerTherapyRequests/updateTherapyRequest"
+import { mutateLinkedTherapyRequest } from "@/api/controllerTherapyRequests/linkedTherapyRequest"
 import { TherapyRequestDto } from "@/common/dto/therapyRequest.dto"
 import { MyContext } from "@/common/types/myContext"
 import { FORM_INPUT_TYPES } from "@/components/Form/enums/formInputTypes"
@@ -37,6 +38,10 @@ const therapyRequestTransfer: BotConversation = {
           type: FORM_INPUT_TYPES.SELECT,
           values: psychologists
             .filter((psychologist) => {
+              if (therapyRequest.handoffSelection)
+                return (
+                  psychologist._id !== therapyRequest.handoffSelection.owner
+                )
               return therapyRequest.psychologist
                 ? psychologist._id !== therapyRequest.psychologist._id
                 : true
@@ -54,18 +59,24 @@ const therapyRequestTransfer: BotConversation = {
       if (formResult.status !== FORM_RESULT_STATUSES.FINISHED)
         return { ctx: current }
       if (!(await guard(current))) return { ctx: current, stepsBack: 2 }
+      const target = formResult.data.psychologist
+      if (typeof target !== "string") return { ctx: current }
       const outcome = await safeCourseExternal(
         conversation,
         "write",
         async () =>
-          Boolean(
-            await updateTherapyRequest(current, therapyRequest._id, {
-              psychologist:
-                typeof formResult.data.psychologist === "string"
-                  ? formResult.data.psychologist
-                  : undefined,
-            })
-          )
+          therapyRequest.handoffSelection
+            ? mutateLinkedTherapyRequest(
+                current,
+                therapyRequest._id,
+                therapyRequest.handoffSelection,
+                { action: "redirect", target }
+              )
+            : Boolean(
+                await updateTherapyRequest(current, therapyRequest._id, {
+                  psychologist: target,
+                })
+              )
       )
       if (outcome.kind === "success") {
         await current.reply("Заявка перенаправлена.")

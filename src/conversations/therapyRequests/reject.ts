@@ -1,8 +1,11 @@
 import { safeCourseExternal } from "@/api/common/courseOutcome"
 import { rejectTherapyRequest } from "@/api/controllerTherapyRequests/rejectTherapyRequest"
+import { mutateLinkedTherapyRequest } from "@/api/controllerTherapyRequests/linkedTherapyRequest"
 import type { TherapyRequestDto } from "@/common/dto/therapyRequest.dto"
 import {
   reportCourseWriteFailure,
+  courseMenuResult,
+  coursePrompt,
   type CourseSubmitGuard,
 } from "@/conversations/coursePrompt"
 import { CONVERSATION_NAMES } from "../enums/conversationNames"
@@ -14,12 +17,35 @@ const therapyRequestReject: BotConversation = {
     (therapyRequest: TherapyRequestDto, guard?: CourseSubmitGuard) =>
     async (conversation, ctx) => {
       if (guard && !(await guard(ctx))) return { ctx, stepsBack: 2 }
+      if (therapyRequest.handoffSelection) {
+        const answer = await coursePrompt(
+          conversation,
+          ctx,
+          "Отклонить заявку и вернуть её для выбора другого психолога?",
+          [{ label: "Отклонить заявку", action: "confirm" }]
+        )
+        if (answer.action !== "confirm")
+          return courseMenuResult(answer.ctx, answer.action)
+        ctx = answer.ctx
+        if (guard && !(await guard(ctx))) return { ctx, stepsBack: 2 }
+      }
       const outcome = await safeCourseExternal(conversation, "write", () =>
-        rejectTherapyRequest(ctx, therapyRequest._id)
+        therapyRequest.handoffSelection
+          ? mutateLinkedTherapyRequest(
+              ctx,
+              therapyRequest._id,
+              therapyRequest.handoffSelection,
+              { action: "decline" }
+            )
+          : rejectTherapyRequest(ctx, therapyRequest._id)
       )
       if (outcome.kind === "success") {
-        await ctx.reply("Заявка отклонена.")
-        return { stepsBack: 2 }
+        await ctx.reply(
+          outcome.value
+            ? "Заявка отклонена."
+            : "Карточка изменилась. Откройте список заново."
+        )
+        return { ctx, stepsBack: 2 }
       }
       await reportCourseWriteFailure(
         ctx,

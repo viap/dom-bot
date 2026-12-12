@@ -5,7 +5,12 @@ import { getPsychologistClients } from "@/api/controllerPsychologists/getPsychol
 import { isCourseId } from "@/api/common/courseResponse"
 import { acceptTherapyRequest } from "@/api/controllerTherapyRequests/acceptTherapyRequest"
 import { getTherapyRequest } from "@/api/controllerTherapyRequests/getTherapyRequest"
+import {
+  getLinkedTherapyRequest,
+  mutateLinkedTherapyRequest,
+} from "@/api/controllerTherapyRequests/linkedTherapyRequest"
 import type { AcceptChoice, RequestRow } from "@/common/dto/course.dto"
+import type { HandoffSelection } from "@/common/dto/therapyRequest.dto"
 import type { MyContext } from "@/common/types/myContext"
 import {
   busyScreen,
@@ -27,17 +32,21 @@ async function readState(
   conversation: Conversation<MyContext>,
   ctx: MyContext,
   id: string,
-  displayedVersion?: string
+  displayedVersion?: string,
+  handoff?: HandoffSelection
 ): Promise<RequestState> {
   const result = await safeCourseExternal(
     conversation,
     "read",
     async (): Promise<RequestState> => {
-      const detail = await getTherapyRequest(ctx, id)
+      const detail = handoff
+        ? await getLinkedTherapyRequest(ctx, id, handoff)
+        : await getTherapyRequest(ctx, id)
       const owner =
-        detail.caseCode === undefined
+        detail.handoffSelection?.owner ??
+        (detail.caseCode === undefined
           ? detail.psychologistId
-          : detail.psychologist?._id
+          : detail.psychologist?._id)
       if (!owner || owner !== ctx.session.psychologist?._id)
         return "unavailable"
       if (
@@ -61,6 +70,11 @@ async function readState(
         : "changed"
     }
   )
+  if (
+    result.kind === "conflict" &&
+    (result.code === "handoff_changed" || result.code === "handoff_busy")
+  )
+    return "changed"
   return result.kind === "success" ? result.value : "unavailable"
 }
 
@@ -82,7 +96,8 @@ async function selectChoice(
   requestName: string,
   entries: string[],
   expectedVersion: string,
-  displayedVersion?: string
+  displayedVersion?: string,
+  handoff?: HandoffSelection
 ) {
   const roster = await safeCourseExternal(conversation, "read", async () => {
     const eligible = new Set(entries.map((id) => id.toLowerCase()))
@@ -137,7 +152,8 @@ async function selectChoice(
       conversation,
       ctx,
       requestId,
-      displayedVersion
+      displayedVersion,
+      handoff
     )
     if (state !== "open") {
       await ctx.reply(stateText(state))
@@ -162,8 +178,13 @@ async function selectChoice(
     if (confirmation.action === "back") continue
     if (confirmation.action === "confirm") {
       if (
-        (await readState(conversation, ctx, requestId, displayedVersion)) ===
-        "open"
+        (await readState(
+          conversation,
+          ctx,
+          requestId,
+          displayedVersion,
+          handoff
+        )) === "open"
       )
         return { ctx, choice }
       await ctx.reply(stateText("changed"))
@@ -185,9 +206,17 @@ async function accept(
     return
   }
   if (guard && !(await guard(ctx))) return { ctx, stepsBack: 2 }
-  const read = (current: MyContext) => readState(conversation, current, id)
+  const handoff = row.handoffSelection
+  const read = (current: MyContext) =>
+    readState(conversation, current, id, undefined, handoff)
   const requestLabel = "Заявка «" + row.name.slice(0, 160) + "»."
-  const initial = await readState(conversation, ctx, id, row.expectedVersion)
+  const initial = await readState(
+    conversation,
+    ctx,
+    id,
+    row.expectedVersion,
+    handoff
+  )
   let continuing = initial === "pending"
   if (continuing) {
     const answer = await coursePrompt(
@@ -202,6 +231,14 @@ async function accept(
   } else if (initial !== "open" || row.acceptancePending) {
     await ctx.reply(stateText(initial === "open" ? "changed" : initial))
     return
+  } else if (handoff) {
+    const answer = await coursePrompt(conversation, ctx, "Принять заявку?", [
+      { label: "Принять заявку", action: "confirm" },
+    ])
+    if (answer.action !== "confirm")
+      return courseMenuResult(answer.ctx, answer.action)
+    ctx = answer.ctx
+    if (guard && !(await guard(ctx))) return { ctx, stepsBack: 2 }
   }
 
   let choice: AcceptChoice | undefined
@@ -211,7 +248,12 @@ async function accept(
       return
     }
     const result = await safeCourseExternal(conversation, "write", () =>
-      acceptTherapyRequest(ctx, id, choice)
+      handoff
+        ? mutateLinkedTherapyRequest(ctx, id, handoff, {
+            action: "accept",
+            choice,
+          })
+        : acceptTherapyRequest(ctx, id, choice)
     )
     if (result.kind === "success" && result.value === true) {
       await ctx.reply("Заявка принята.")
@@ -230,7 +272,8 @@ async function accept(
         row.name,
         result.clientEntryIds,
         result.expectedVersion,
-        row.expectedVersion
+        row.expectedVersion,
+        handoff
       )
       if (!selected) return { ctx }
       if (!selected.choice)

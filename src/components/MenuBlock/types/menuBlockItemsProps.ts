@@ -10,6 +10,7 @@ export type MenuBlockItemsProps = {
   roles?: Array<ROLES>
 
   content?: string | ((...props: Array<unknown>) => string)
+  contentLink?: { text: string; url: string }
   items?: Array<MenuBlockItemsProps>
   options?: Partial<MenuBlockOptions>
   searchText?: string

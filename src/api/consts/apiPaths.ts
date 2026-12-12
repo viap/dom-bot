@@ -68,6 +68,8 @@ export const API_PATHS = {
     all: "/therapy-requests",
     one: (therapyRequestId: string) =>
       `/therapy-requests/${requireCourseId(therapyRequestId)}`,
+    linked: (therapyRequestId: string) =>
+      `/therapy-requests/linked/${requireCourseId(therapyRequestId)}`,
     forPsychologist: (psychologistId: string) =>
       `/therapy-requests/psychologist/${psychologistId}`,
     create: "/therapy-requests",

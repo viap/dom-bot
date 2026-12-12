@@ -31,6 +31,7 @@ import {
 
 const snippet = (value: string | undefined, length = 700) =>
   value && value.length > length ? value.slice(0, length) + "…" : value
+const handoffPhonePattern = /^\+[1-9]\d{6,14}$/
 
 const action = (
   name: string,
@@ -50,12 +51,13 @@ export function courseCard(
 ) {
   const items: PartialMenuBlockItemsProps[] = []
   let sessionTarget: NewCourseSessionTarget | undefined
+  let contentLink: PartialMenuBlockItemsProps["contentLink"]
   const lines: Array<string | false | undefined> = []
   const current =
     detail.caseCode === undefined &&
     detail.status !== "archived" &&
     !detail.resumeTransition &&
-    !!selection.version
+    (!!selection.version || !!selection.handoff)
   const transition = courseTransitionOffer(ctx, selection, detail)
   if ("_id" in detail) {
     const roles = ctx.session.user?.roles ?? []
@@ -66,6 +68,15 @@ export function courseCard(
             (contact) => contact.network === SocialNetworks.Telegram
           )?.username
         : undefined
+    const contacts = [detail.directContact, detail.secondaryContact]
+    if (selection.handoff) {
+      const phone = contacts.find((contact) => contact?.type === "phone")
+      if (phone && handoffPhonePattern.test(phone.phoneE164))
+        contentLink = {
+          text: "Открыть WhatsApp",
+          url: `https://wa.me/${phone.phoneE164.slice(1)}`,
+        }
+    }
     lines.push(
       getTextOfData("", {
         Имя: snippet(detail.name, 160),
@@ -74,7 +85,16 @@ export function courseCard(
             " в " +
             getLocalTimeString(detail.createdAt)
           : undefined,
-        Запрос: snippet(detail.descr),
+        Запрос:
+          snippet(detail.descr) ??
+          (selection.handoff ? "Заявитель не оставил комментарий" : undefined),
+        Специализация: snippet(detail.specialization, 150),
+        Формат:
+          detail.consultationFormat === "online"
+            ? "Онлайн"
+            : detail.consultationFormat === "in_person_tbilisi"
+            ? "Очно в Тбилиси"
+            : snippet(detail.consultationFormat, 150),
         Пол: detail.clientGender && clientGenderLabels[detail.clientGender],
         Категория:
           detail.requestCategory &&
@@ -89,7 +109,9 @@ export function courseCard(
             .join(" · "),
         "Заявка принята": detail.accepted ? "да" : "нет",
       }),
-      getTextOfContactsData(detail.contacts?.slice(0, 8) ?? [])
+      selection.handoff
+        ? contacts.map(handoffContactText).filter(Boolean).join("\n")
+        : getTextOfContactsData(detail.contacts?.slice(0, 8) ?? [])
     )
     const props = [
       {
@@ -103,6 +125,7 @@ export function courseCard(
           expectedVersion: detail.expectedVersion,
         }),
         ...(detail.acceptancePending && { acceptancePending: true }),
+        ...(selection.handoff && { handoffSelection: selection.handoff }),
       },
     ]
     if (selection.scope === SUBMENU_TYPES.PSYCHOLOGIST_THERAPY_REQUESTS) {
@@ -246,6 +269,7 @@ export function courseCard(
       ? "Архивирование не завершено. Откройте карточку заново или обратитесь к администратору."
       : ""
   return {
+    contentLink,
     text: [
       [...lines, getTextOfData("", { Статус: status })]
         .filter(Boolean)
@@ -291,6 +315,21 @@ export function courseCard(
         : [],
     items,
   }
+}
+
+export function handoffContactText(contact: RequestDetail["directContact"]) {
+  if (
+    contact?.type === "telegram" &&
+    /^[A-Za-z0-9_]{5,32}$/.test(contact.username)
+  ) {
+    const label = ReplyMarkup.escapeForParseModeV2(`@${contact.username}`)
+    const hint = contact.verified ? "" : " · username не подтверждён"
+    return `[${label}](https://t.me/${
+      contact.username
+    })${ReplyMarkup.escapeForParseModeV2(hint)}`
+  }
+  if (contact?.type === "phone" && handoffPhonePattern.test(contact.phoneE164))
+    return getTextOfData("", { Телефон: contact.phoneE164 })
 }
 
 export async function lastSessionDefaults(

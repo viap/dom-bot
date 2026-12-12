@@ -99,7 +99,10 @@ async function sanitize(
         chatId,
         messageId,
         text,
-        markdown ? ReplyMarkup.parseModeV2 : undefined,
+        {
+          ...(markdown ? ReplyMarkup.parseModeV2 : {}),
+          reply_markup: { inline_keyboard: [] },
+        },
         cleanupSignal()
       )
     )

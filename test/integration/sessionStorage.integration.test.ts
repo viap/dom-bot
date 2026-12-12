@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { after, before, describe, it } from "node:test"
 import * as MongoStorage from "@grammyjs/storage-mongodb"
 import { createDomBot } from "@/createDomBot"
@@ -18,6 +19,7 @@ import { SessionData } from "@/common/types/sessionData"
 import { withMockedApiClient } from "../helpers/apiClientMock"
 import { MENU_ITEM_TYPES } from "@/components/MenuBlock/enums/menuItemTypes"
 import { getSessions } from "@/services/db/connectDB"
+import { mongoAssignmentReports } from "@/components/NotificationListener/applicationAssignments"
 import {
   createMongoIntegrationConnection,
   getMongoIntegrationConfig,
@@ -69,6 +71,28 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
 
     await adapter.delete("101/201")
     assert.equal(await adapter.read("101/201"), undefined)
+  })
+
+  it("recovers a confirmed assignment receipt across Mongo report-store instances", async () => {
+    assert.ok(connection?.db)
+    const db = connection.db
+    const store = () =>
+      mongoAssignmentReports(db.collection("application_assignment_reports"))
+    const report = {
+      _id: randomUUID(),
+      result: { outcome: "sent" as const, messageId: 42 },
+    }
+    await store().save(report)
+    try {
+      await store().save({ ...report, result: { outcome: "unknown" } })
+      assert.deepEqual(
+        (await store().pending()).find(({ _id }) => _id === report._id),
+        report
+      )
+    } finally {
+      await store().remove(report._id)
+    }
+    assert.ok(!(await store().pending()).some(({ _id }) => _id === report._id))
   })
 
   it("persists sessions across adapter instances and isolates users/chats", async () => {

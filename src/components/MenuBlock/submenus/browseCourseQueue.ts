@@ -33,6 +33,7 @@ import {
 type CourseMenu = {
   items: PartialMenuBlockItemsProps[]
   content?: string
+  contentLink?: MenuBlockItemsProps["contentLink"]
   retainedContent?: true | string
 }
 const escape = ReplyMarkup.escapeForParseModeV2
@@ -40,6 +41,20 @@ const message = (text: string): CourseMenu => ({
   items: [],
   content: escape(text),
 })
+
+export function courseCardMenuItem(
+  name: string,
+  target: CourseSelection | null
+): PartialMenuBlockItemsProps {
+  return {
+    ...(target && { key: target.id }),
+    name,
+    privateContent: true,
+    submenu: SUBMENU_TYPES.COURSE_CARD,
+    options: { columns: 1, withSearch: false },
+    props: [target],
+  }
+}
 
 export async function loadCourseMenu(
   conversation: Conversation<MyContext>,
@@ -56,13 +71,8 @@ export async function loadCourseMenu(
     if (!result.value.length) return message("Список пуст.")
     return {
       items: result.value.map(({ label, name, target }) => ({
-        ...(target && { key: target.id }),
-        name: target ? label : label + " · недоступна",
+        ...courseCardMenuItem(target ? label : label + " · недоступна", target),
         searchText: name,
-        privateContent: true,
-        submenu: SUBMENU_TYPES.COURSE_CARD,
-        options: { columns: 1, withSearch: false },
-        props: [target],
       })),
     }
   }
@@ -106,6 +116,7 @@ export async function loadCourseMenu(
     history,
     sessionTarget,
     retainedContent,
+    contentLink,
   } = current.value
 
   if (submenu === SUBMENU_TYPES.COURSE_HISTORY) {
@@ -195,7 +206,7 @@ export async function loadCourseMenu(
     })
   if (transitionItem && transition?.command.action === "archive")
     cardItems.push(transitionItem)
-  return { content: text, items: cardItems, retainedContent }
+  return { content: text, contentLink, items: cardItems, retainedContent }
 }
 
 function canReadClientSessions(ctx: MyContext, selection: CourseSelection) {

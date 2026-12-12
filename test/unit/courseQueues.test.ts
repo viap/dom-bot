@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, it, type TestContext } from "node:test"
 import { AxiosError, type InternalAxiosRequestConfig } from "axios"
-import { GrammyError } from "grammy"
+import { GrammyError, type InlineKeyboard } from "grammy"
 import { calculateSessionCommission } from "@/conversations/therapySessions/add"
 import { createDomBot } from "@/createDomBot"
 import { CURRENCIES } from "@/common/enums/currencies"
@@ -170,6 +170,13 @@ function harness(
       bot.handleUpdate(
         callbackUpdate("course:" + action, { messageId, updateId: ++updateId })
       ),
+    clickAssignment: async (id: string, revision: number) =>
+      bot.handleUpdate(
+        callbackUpdate(JSON.stringify({ requestCard: [id, revision] }), {
+          messageId: screen().id,
+          updateId: ++updateId,
+        })
+      ),
     pickPastDate: async () =>
       bot.handleUpdate(
         callbackUpdate("n_2025-12-01_0", {
@@ -178,6 +185,7 @@ function harness(
         })
       ),
     screen,
+    sentMessages: messages,
     allCalls: () => JSON.stringify(telegram.calls),
     deletedMessages: () =>
       telegram
@@ -611,6 +619,153 @@ describe(
           )
         }
       )
+    }
+
+    it("opens the assigned card directly with both contacts", async (t) => {
+      const handoffSelection = { owner: ownerId.toLowerCase(), revision: 3 }
+      const row = { ...request(), handoffSelection }
+      const linkedPath = "/therapy-requests/linked/" + requestId
+      const h = harness(t, (config, path) => {
+        if (path.endsWith("/me")) return ok([row])
+        assert.equal(path, linkedPath)
+        assert.deepEqual(config.params, handoffSelection)
+        return ok({
+          ...row,
+          directContact: {
+            type: "telegram",
+            username: "other_channel",
+            verified: false,
+          },
+          secondaryContact: {
+            type: "phone",
+            phoneE164: "+995555123456",
+            whatsappAvailable: false,
+          },
+        })
+      })
+      await h.send("/menu")
+      await h.clickAssignment(requestId, handoffSelection.revision)
+
+      assert.deepEqual(h.calls().map(({ url }) => new URL(url!).pathname), [
+        linkedPath,
+      ])
+      const detail = h.sentMessages().at(-2)!.payload
+      const text = String(detail.text)
+      assert.match(text, /Тестовая заявка/)
+      assert.match(text, /https:\/\/t\.me\/other_channel[\s\S]*995555123456/)
+      assert.deepEqual(
+        (detail.reply_markup as InlineKeyboard).inline_keyboard,
+        [[{ text: "Открыть WhatsApp", url: "https://wa.me/995555123456" }]]
+      )
+      assert.ok(h.screen().items.some(({ text }) => text.startsWith("Принять")))
+      await h.click("back")
+      assert.match(h.screen().text, /Новые заявки/)
+    })
+
+    it("shows a linked legacy card without a request text or staff actions", async (t) => {
+      const handoffSelection = { owner: ownerId.toLowerCase(), revision: 3 }
+      const linkedPath = "/therapy-requests/linked/" + requestId
+      const h = harness(
+        t,
+        (_config, path) => {
+          assert.equal(path, linkedPath)
+          return ok({
+            ...request(),
+            allowedActions: [],
+            handoffSelection,
+            descr: undefined,
+            specialization: "Семейная терапия",
+            directContact: {
+              type: "telegram",
+              username: "legacy_client",
+              verified: true,
+            },
+          })
+        },
+        [ROLES.EDITOR, ROLES.PSYCHOLOGIST]
+      )
+
+      await h.send("/menu")
+      await h.clickAssignment(requestId, handoffSelection.revision)
+
+      assert.match(h.screen().text, /Заявитель не оставил комментарий/)
+      assert.match(h.screen().text, /Семейная терапия/)
+      assert.match(h.screen().text, /https:\/\/t\.me\/legacy_client/)
+      assert.deepEqual(h.screen().items.map(({ text }) => text), [
+        "Принять заявку",
+        "Отклонить заявку",
+        "Перенаправить заявку",
+      ])
+    })
+
+    it("keeps a stale or revoked assignment button from showing a card", async (t) => {
+      const linkedPath = "/therapy-requests/linked/" + requestId
+      const h = harness(t, (config, path) => {
+        assert.equal(path, linkedPath)
+        assert.deepEqual(config.params, {
+          owner: ownerId.toLowerCase(),
+          revision: 2,
+        })
+        return rejectHttp(config, 409, {
+          statusCode: 409,
+          code: "handoff_changed",
+        })
+      })
+      await h.send("/menu")
+      await h.clickAssignment(requestId, 2)
+      assert.match(h.screen().text, /Назначение изменилось/)
+      assert.deepEqual(h.screen().items, [])
+      assert.doesNotMatch(h.messages(), /Тестовая заявка|Открыть WhatsApp/)
+    })
+
+    for (const [phoneFirst, whatsappAvailable] of [
+      [true, true],
+      [false, true],
+      [false, false],
+    ] as const) {
+      it(`shows both linked contacts (phone first: ${phoneFirst}, WhatsApp: ${whatsappAvailable})`, async (t) => {
+        const handoffSelection = { owner: ownerId, revision: 1 }
+        const row = { ...request(), handoffSelection }
+        const phone = {
+          type: "phone",
+          phoneE164: "+995555123456",
+          whatsappAvailable,
+        }
+        const telegram = {
+          type: "telegram",
+          username: "other_channel",
+          verified: false,
+        }
+        const h = harness(t, (_c, path) => {
+          if (path.endsWith("/me")) return ok([row])
+          assert.equal(path, "/therapy-requests/linked/" + requestId)
+          return ok({
+            ...row,
+            directContact: phoneFirst ? phone : telegram,
+            secondaryContact: phoneFirst ? telegram : phone,
+          })
+        })
+        await h.send("/menu", "Мои заявки", "Новые заявки")
+        await h.click("row0")
+
+        const replies = h.sentMessages()
+        const detail = replies.at(-2)!.payload
+        const text = String(detail.text)
+        const phonePosition = text.indexOf("995555123456")
+        const telegramPosition = text.indexOf("https://t.me/other_channel")
+        assert.ok(phonePosition >= 0 && telegramPosition >= 0)
+        assert.equal(phonePosition < telegramPosition, phoneFirst)
+        assert.deepEqual(
+          (detail.reply_markup as InlineKeyboard).inline_keyboard,
+          [[{ text: "Открыть WhatsApp", url: "https://wa.me/995555123456" }]]
+        )
+        assert.ok(
+          h.screen().items.some(({ text }) => text.startsWith("Принять"))
+        )
+
+        await h.click("back")
+        assert.match(h.screen().text, /Новые заявки/)
+      })
     }
 
     for (const button of ["Принять", "Отклонить"] as const) {

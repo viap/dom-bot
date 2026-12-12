@@ -4,9 +4,9 @@ import { MENU_ITEM_TYPES } from "@/components/MenuBlock/enums/menuItemTypes"
 import { QuizGivenAnswers } from "@/components/Quiz/types/quizGivenAnswers"
 import mongoose from "mongoose"
 
-export type DeepLink = {
-  goTo: MENU_ITEM_TYPES
-}
+export type DeepLink =
+  | { goTo: MENU_ITEM_TYPES }
+  | { requestCard: { requestId: string; revision: number } }
 
 export type RecoveryReason = "release" | "access" | "stuck"
 

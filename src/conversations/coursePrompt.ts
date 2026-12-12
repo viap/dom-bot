@@ -34,7 +34,13 @@ export async function reportCourseWriteFailure(
       await ctx.reply("Карточка не найдена. Откройте список заново.")
       return
     case "conflict":
-      if (failure.code === "VERSION_STALE" || failure.code === "CHOICE_STALE") {
+      if (
+        failure.code === "VERSION_STALE" ||
+        failure.code === "CHOICE_STALE" ||
+        failure.code === "handoff_changed" ||
+        failure.code === "handoff_selection_required" ||
+        failure.code === "handoff_busy"
+      ) {
         await ctx.reply("Версия карточки изменилась. Откройте её заново.")
         return
       }
