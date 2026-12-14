@@ -21,7 +21,10 @@ import { defaultRoles } from "./consts/defaultRoles"
 import { MENU_ITEM_TYPES } from "./enums/menuItemTypes"
 import { SUBMENU_TYPES } from "./enums/submenuTypes"
 import { trackCourseDetailMessage } from "@/common/utils/closeCourseDetailMessage"
-import { courseCardMenuItem, loadCourseMenu } from "./submenus/browseCourseQueue"
+import {
+  courseCardMenuItem,
+  loadCourseMenu,
+} from "./submenus/browseCourseQueue"
 import {
   canReadCourseQueue,
   idOrNull,
@@ -503,7 +506,7 @@ export default class MenuBlock {
           )
           if (botConversation) {
             // NOTICE: fall inside a conversation
-            await this.showConversation(botConversation)
+            if (await this.showConversation(botConversation)) return
           }
         } catch (e) {
           this.conversation.log(BOT_ERRORS.CONVERSATION, getSafeErrorDetails(e))
@@ -595,6 +598,7 @@ export default class MenuBlock {
       this.ctx
     )) as ConversationResult | undefined
 
+    if (conversationResult?.closeMenu) return true
     if (conversationResult) {
       if (conversationResult.ctx) this.ctx = conversationResult.ctx
       // FIXME: -------------------------- Might need to be removed:start --------------------------------- //

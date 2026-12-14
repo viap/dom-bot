@@ -3,6 +3,7 @@ import { MenuBlockItemsProps } from "@/components/MenuBlock/types/menuBlockItems
 import type { MyContext } from "@/common/types/myContext"
 
 export type ConversationResult = {
+  closeMenu?: boolean
   ctx?: MyContext
   stepsBack?: number
   // ---
