@@ -141,7 +141,7 @@ export function createDomBot({
       source.me
     ) as MyContext
     menu.session = source.session
-    await routes.middleware()(menu, async () => {})
+    await routes.middleware()(menu, () => Promise.resolve())
   }
 
   domBot.use(

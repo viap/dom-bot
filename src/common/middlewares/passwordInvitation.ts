@@ -67,7 +67,8 @@ export function passwordInvitations(
         reply.text?.startsWith(loginPrompt) ||
         reply.text?.startsWith(legacyPrompt))
     const item = session.passwordInvitation
-    const receipt = (id: number) => "password-input/" + ctx.chat!.id + "/" + id
+    const chatId = ctx.chat.id
+    const receipt = (id: number) => "password-input/" + chatId + "/" + id
     // Telegram omits nested replies. Identify subsequent edits and quoted
     // copies by message id without retaining the message or password.
     if (
@@ -110,9 +111,7 @@ export function passwordInvitations(
         hasTermsAgreement: false,
         quizAnswers: {},
       })
-      await ctx.api
-        .deleteMessage(ctx.chat!.id, messageId)
-        .catch(() => undefined)
+      await ctx.api.deleteMessage(chatId, messageId).catch(() => undefined)
     }
 
     // Telegram returns rendered text, even though v20 sent MarkdownV2.
@@ -140,12 +139,12 @@ export function passwordInvitations(
       }
     }
 
-    async function sendPrompt(invitation: PasswordInvitation) {
+    const sendPrompt = async (invitation: PasswordInvitation) => {
       // Persist before sending. If Telegram accepted a send but its response
       // was lost, a marked reply is consumed and cannot authorize a write.
       delete invitation.messageId
       session.passwordInvitation = invitation
-      await storage.write(key!, session)
+      await storage.write(key, session)
       const keyboard = passwordForm(invitation).inputKeyboard
       if (invitation.stage === "password") {
         // Telegram accepts only one reply_markup per message. Install the
