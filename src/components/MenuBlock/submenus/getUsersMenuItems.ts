@@ -23,12 +23,13 @@ export async function loadUsersMenuItems(
 ): Promise<Array<PartialMenuBlockItemsProps>> {
   return (await getAllUsers(ctx))
     .reverse()
-    .map((user) => getUserMenuItem(parent, user))
+    .map((user) => getUserMenuItem(parent, user, ctx))
 }
 
 export function getUserMenuItem(
   parent: MenuBlockItemsProps,
-  user: UserDto
+  user: UserDto,
+  ctx: MyContext
 ): PartialMenuBlockItemsProps {
   const props = [user]
 
@@ -87,12 +88,14 @@ export function getUserMenuItem(
       props,
       ...(isPrivilegedUser ? { roles: [ROLES.ADMIN] } : {}),
     },
-    {
-      name: "Установить пароль",
-      conversation: CONVERSATION_NAMES.USER_SET_PASSWORD,
-      props,
-      roles: [ROLES.ADMIN],
-    },
+    ctx.chat?.type === "private" &&
+      ctx.session.user?._id !== user._id && {
+        name: "Установить пароль",
+        privateContent: true,
+        conversation: CONVERSATION_NAMES.USER_SET_PASSWORD,
+        props,
+        roles: [ROLES.ADMIN],
+      },
     !user.roles.includes(ROLES.PSYCHOLOGIST)
       ? {
           name: `Добавить роль "${

@@ -1,3 +1,4 @@
+import { passwordInvitations } from "@/common/middlewares/passwordInvitation"
 import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
 import { autoRetry } from "@grammyjs/auto-retry"
 import { conversations } from "@grammyjs/conversations"
@@ -5,6 +6,8 @@ import { sequentialize } from "@grammyjs/runner"
 import {
   Bot,
   BotConfig,
+  Composer,
+  Context,
   GrammyError,
   HttpError,
   MiddlewareFn,
@@ -114,6 +117,42 @@ export function createDomBot({
   )
   domBot.use(skipSessionWriteIfReleased)
 
+  const routes = new Composer<MyContext>()
+  const MenuContext = botConfig?.ContextConstructor ?? Context
+  const openMainMenu = async (source: MyContext) => {
+    if (!source.message || isReleasedUpdate(source)) return
+    // The menu records its entry update for replay. Give it only a fresh
+    // command and the authenticated session, never the password or its quote.
+    const { message_id, date, chat, from } = source.message
+    const text = "/" + BOT_COMMANDS.MENU
+    const menu = new MenuContext(
+      {
+        update_id: source.update.update_id,
+        message: {
+          message_id,
+          date,
+          chat,
+          from,
+          text,
+          entities: [{ type: "bot_command", offset: 0, length: text.length }],
+        },
+      },
+      source.api,
+      source.me
+    ) as MyContext
+    menu.session = source.session
+    await routes.middleware()(menu, async () => {})
+  }
+
+  domBot.use(
+    passwordInvitations(
+      sessionStorage,
+      authMiddleware,
+      conversationVersion,
+      openMainMenu
+    )
+  )
+
   // Authentication and conversation routing apply only to eligible human chat
   // updates addressed to this bot. Ignored commands must not call dom-api.
   domBot.use(async (ctx, next) => {
@@ -135,9 +174,9 @@ export function createDomBot({
   domBot.use(applicationReplyMiddleware)
 
   /** API: login */
-  domBot.use(authMiddleware)
+  domBot.use(authMiddleware, routes)
 
-  domBot.use(async (ctx, next) => {
+  routes.use(async (ctx, next) => {
     const key = getSessionKey(ctx)
     if (key && ctx.chat?.type === "private") {
       // Use the bot API outside the conversations v1 per-update interceptor.
@@ -167,13 +206,13 @@ export function createDomBot({
   })
 
   /** CONVERSATIONS: init */
-  domBot.use(conversations())
+  routes.use(conversations())
 
-  domBot.use(createInteractionRecoveryGate(conversationVersion))
-  domBot.use(syncRoleAwareCommandsOnChange)
+  routes.use(createInteractionRecoveryGate(conversationVersion))
+  routes.use(syncRoleAwareCommandsOnChange)
 
   /** COMMAND HANDLERS: start */
-  domBot.command(BOT_COMMANDS.START, async (ctx) => {
+  routes.command(BOT_COMMANDS.START, async (ctx) => {
     try {
       await ctx.conversation.exit()
     } catch (error) {
@@ -195,17 +234,17 @@ export function createDomBot({
   })
 
   /** CONVERSATIONS: use */
-  domBot
+  routes
     .filter(getFilterByCommand(BOT_COMMANDS.TERMS_AGREEMENT))
     .use(
       BotConversations.getMiddlewareByName(CONVERSATION_NAMES.TERMS_AGREEMENT)
     )
 
-  domBot
+  routes
     .filter(getFilterByCommand(BOT_COMMANDS.REQUISITES))
     .use(BotConversations.getMiddlewareByName(CONVERSATION_NAMES.REQUISITES))
 
-  domBot
+  routes
     .filter(async (ctx) => {
       return (
         isRecoveryMenuRegistrationRequired(ctx) ||
@@ -216,10 +255,10 @@ export function createDomBot({
       BotConversations.getMiddlewareByName(CONVERSATION_NAMES.SELECT_MENU_ITEM)
     )
 
-  domBot.use(dispatchPendingRecovery)
+  routes.use(dispatchPendingRecovery)
 
   /* CALLBACKS */
-  domBot.on("callback_query:data", async (ctx: MyContext) => {
+  routes.on("callback_query:data", async (ctx: MyContext) => {
     // A current course prompt consumes its own callback inside the conversation.
     if (ctx.callbackQuery?.data?.startsWith("course:")) {
       await acknowledgeCallback(
@@ -239,23 +278,23 @@ export function createDomBot({
   })
 
   /** COMMAND HANDLERS */
-  domBot.command(BOT_COMMANDS.TERMS_AGREEMENT, async (ctx) => {
+  routes.command(BOT_COMMANDS.TERMS_AGREEMENT, async (ctx) => {
     await ctx.conversation.reenter(CONVERSATION_NAMES.TERMS_AGREEMENT)
   })
 
   /** COMMAND HANDLERS */
-  domBot.command(BOT_COMMANDS.REQUISITES, async (ctx) => {
+  routes.command(BOT_COMMANDS.REQUISITES, async (ctx) => {
     await ctx.conversation.enter(CONVERSATION_NAMES.REQUISITES, {
       overwrite: true,
     })
   })
 
-  domBot.command(BOT_COMMANDS.MENU, async (ctx) => {
+  routes.command(BOT_COMMANDS.MENU, async (ctx) => {
     delete ctx.session.menuDeepLink
     await ctx.conversation.enter(CONVERSATION_NAMES.SELECT_MENU_ITEM)
   })
 
-  domBot.command(BOT_COMMANDS.MANUAL, async (ctx) => {
+  routes.command(BOT_COMMANDS.MANUAL, async (ctx) => {
     try {
       await ctx.conversation.exit()
     } catch (error) {
@@ -270,7 +309,7 @@ export function createDomBot({
 
   /** MESSAGE HANDLERS */
 
-  domBot.on("message", async (ctx) => {
+  routes.on("message", async (ctx) => {
     // const activeConversations = await ctx.conversation.active()
     // if (Object.keys(activeConversations).length === 0) {
     // }

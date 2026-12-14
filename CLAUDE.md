@@ -53,6 +53,8 @@ The bot uses long polling (`getUpdates`) via `@grammyjs/runner`. If you see webh
 ### Key Architectural Patterns
 
 #### Conversation-Based Architecture
+
+Private password requests must go through the password invitation middleware before conversations, public replies and echoes. Persist only invitation metadata before sending a forced-reply prompt. Never handle the temporary password in a conversation or log HTTP bodies on user routes.
 Uses `@grammyjs/conversations` for multi-step user interactions. All conversations are registered in `src/conversations/index.ts` with the `BotConversations` manager:
 
 - Conversations are stateful and can be entered/exited/reentered

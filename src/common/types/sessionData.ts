@@ -55,7 +55,24 @@ export type CourseDetailCleanup = { messageId: number; attempts: number } & (
   | { status: "restricted" | "exhausted" }
 )
 
+export type PasswordInvitation = {
+  id: string
+  stage: "login" | "password"
+  chat: number
+  sender: number
+  actor: string
+  target: string
+  expectedLogin: string | null
+  expectedCredentialVersion: number
+  telegramUsername?: string
+  login?: string
+  expires: number
+  messageId?: number
+}
+
 export type SessionData = {
+  awaitingPasswordMenuReset?: boolean
+  passwordInvitation?: PasswordInvitation
   manualClientForm?: ManualClientForm
   // Write-ahead marker stored separately from the per-chat conversation.
   manualClientAttempt?: { operationId: string; attemptId: string }

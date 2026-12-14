@@ -1,12 +1,9 @@
-import { ACTION_BUTTON_TEXTS } from "@/common/enums/actionButtonTexts"
 import { MyContext } from "@/common/types/myContext"
 import { PrimitiveValues } from "@/common/types/primitiveValues"
 import { getLocalDateString } from "@/common/utils/getLocalDateString"
-import { notEmpty } from "@/common/utils/notEmpty"
 import { ReplyMarkup } from "@/common/utils/replyMarkup"
 import { DatePicker } from "@/components/DatePicker/datePicker"
 import { Conversation } from "@grammyjs/conversations"
-import { Keyboard } from "grammy"
 import { ReplyKeyboardMarkup, ReplyKeyboardRemove } from "grammy/types"
 import { defaultButtonsRow } from "./consts/defaultButtonsRow"
 import { defaultTexts } from "./consts/defaultTexts"
@@ -22,80 +19,22 @@ import { FormResultProps } from "./types/formResultProps"
 import { InferFormResultSimple } from "./types/inferFormResult"
 import { inputValueToString } from "./utils/inputValueToString"
 
-export class Form<T extends readonly FormInputProps[]> {
+import { FormBlock } from "./formBlock"
+
+export class Form<T extends readonly FormInputProps[]> extends FormBlock<T> {
   private status: FORM_RESULT_STATUSES
   private data: Record<string, PrimitiveValues>
-  private inputIndex: number
-  private keyboard?: Keyboard
 
   constructor(
     private conversation: Conversation<MyContext>,
     private ctx: MyContext,
-    private inputs: T,
+    inputs: T,
     private options: FormOptions = { texts: defaultTexts },
-    private buttonRows: Array<Array<FormButtonProps>> = defaultButtonsRow
+    buttonRows: Array<Array<FormButtonProps>> = defaultButtonsRow
   ) {
-    this.inputIndex = -1
+    super(inputs, -1, buttonRows)
     this.status = FORM_RESULT_STATUSES.INITED
     this.data = {}
-
-    this.refreshKeyboardButtons()
-  }
-
-  private refreshKeyboardButtons() {
-    this.keyboard = new Keyboard(this.availableKeyboardButtons).resized(true)
-  }
-
-  private get availableKeyboardButtons() {
-    return this.buttonRows.map((row) => {
-      return row
-        .filter((button) => {
-          switch (button.action) {
-            case FORM_BUTTON_ACTIONS.PREV:
-              return notEmpty(this.prevInput)
-            case FORM_BUTTON_ACTIONS.NEXT:
-              return notEmpty(
-                this.input && (this.input.optional || this.input.default)
-              )
-            default:
-              return true
-          }
-        })
-        .map((button) => {
-          let text = button.text
-          switch (button.action) {
-            case FORM_BUTTON_ACTIONS.PREV:
-              if (this.prevInput)
-                text = `${text} ${
-                  this.prevInput.alias || this.prevInput.name
-                }`.toLowerCase()
-              break
-            case FORM_BUTTON_ACTIONS.NEXT:
-              if (this.nextInput) {
-                text = `${
-                  this.nextInput.alias || this.nextInput.name
-                } ${text}`.toLowerCase()
-              } else if (text === ACTION_BUTTON_TEXTS.NEXT) {
-                text = "Завершить"
-              }
-              break
-          }
-          return {
-            ...button,
-            text,
-          }
-        })
-    })
-  }
-
-  private getButtonAction(text: string): FormButtonProps | undefined {
-    for (const row of this.availableKeyboardButtons) {
-      for (const button of row) {
-        if (button.text === text) {
-          return button
-        }
-      }
-    }
   }
 
   private async showText(
@@ -129,42 +68,6 @@ export class Form<T extends readonly FormInputProps[]> {
     if (text) {
       await this.ctx.reply(text, { ...replyProps, ...ReplyMarkup.parseModeV2 })
     }
-  }
-
-  get input(): FormInputProps | undefined {
-    return this.inputs[this.inputIndex]
-  }
-
-  private get inputKeyboard() {
-    this.refreshKeyboardButtons()
-
-    if (this.input) {
-      const selectorKeyboard =
-        this.input.values && this.input.values.length > 0
-          ? new Keyboard(
-              this.input.values.map((value) => [inputValueToString(value)])
-            )
-          : undefined
-
-      const keyboard = selectorKeyboard
-        ? this.keyboard
-          ? this.keyboard.append(selectorKeyboard)
-          : selectorKeyboard
-        : this.keyboard
-
-      return keyboard
-        ? ReplyMarkup.keyboard(keyboard)
-        : ReplyMarkup.emptyKeyboard
-    }
-    return ReplyMarkup.emptyKeyboard
-  }
-
-  get nextInput(): FormInputProps | undefined {
-    return this.inputs[this.inputIndex + 1]
-  }
-
-  get prevInput(): FormInputProps | undefined {
-    return this.inputs[this.inputIndex - 1]
   }
 
   get currentContext() {

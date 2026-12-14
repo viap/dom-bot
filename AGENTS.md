@@ -141,6 +141,8 @@ All commands and callback routes attach via `BotConversations.getMiddlewareByNam
 
 ## Conversation Pattern
 
+Private password requests must go through the password invitation middleware before conversations, public replies and echoes. Persist only invitation metadata before sending a forced-reply prompt. Never handle the temporary password in a conversation or log HTTP bodies on user routes.
+
 **Structure — implement `BotConversation` interface:**
 ```typescript
 import { BotConversation } from '@/common/types/botConversation';

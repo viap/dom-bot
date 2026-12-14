@@ -1,76 +1,62 @@
-import { safeExternal } from "@/common/utils/safeExternal"
-import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
-import { editUser } from "@/api/controllerUsers/editUser"
-import { EditUserDto } from "@/api/dto/editUser.dto"
+import { randomUUID } from "node:crypto"
+import { getRequest } from "@/api/common/getRequest"
 import { UserDto } from "@/common/dto/user.dto"
-import { BOT_ERRORS } from "@/common/enums/botErrors"
-import { MyContext } from "@/common/types/myContext"
-import { ReplyMarkup } from "@/common/utils/replyMarkup"
-import { FORM_INPUT_TYPES } from "@/components/Form/enums/formInputTypes"
-import { FORM_RESULT_STATUSES } from "@/components/Form/enums/formResultStatuses"
-import { createForm } from "@/components/Form/form"
-import { Conversation } from "@grammyjs/conversations"
+import { ROLES } from "@/common/enums/roles"
+import { PasswordInvitation } from "@/common/types/sessionData"
+import { safeExternal } from "@/common/utils/safeExternal"
 import { CONVERSATION_NAMES } from "../enums/conversationNames"
 import { BotConversation } from "../types/botConversation"
-import { ConversationResult } from "../types/conversationResult"
+import { MyContext } from "@/common/types/myContext"
+import { Conversation } from "@grammyjs/conversations"
+
+type Setup = Pick<
+  PasswordInvitation,
+  "expectedLogin" | "expectedCredentialVersion" | "telegramUsername"
+>
 
 const userSetPassword: BotConversation = {
-  getName() {
-    return CONVERSATION_NAMES.USER_SET_PASSWORD
-  },
-
-  getConversation(user: UserDto) {
-    return async (
-      conversation: Conversation<MyContext>,
-      ctx: MyContext
-    ): Promise<ConversationResult | undefined> => {
-      const inputs = [
-        {
-          name: "password",
-          alias: "пароль",
-          type: FORM_INPUT_TYPES.STRING,
-          owner: user.name,
-        },
-      ] as const
-
-      const form = createForm(conversation, ctx, inputs)
-      const formResult = await form.requestData()
-
-      if (formResult.status === FORM_RESULT_STATUSES.FINISHED) {
-        let result = false
-
-        try {
-          const editedUser = (await safeExternal(conversation, async () => {
-            return await editUser(ctx, user._id, {
-              password: formResult.data.password,
-            })
-          })) as EditUserDto
-
-          result = typeof editedUser === "object"
-        } catch (e) {
-          conversation.log(BOT_ERRORS.REQUEST, getSafeErrorDetails(e))
-        } finally {
-          if (result === true) {
-            await ctx.reply(
-              "*Пароль пользователя изменен*",
-              ReplyMarkup.parseModeV2
-            )
-          } else {
-            await ctx.reply(
-              "*Не удалось изменить пароль пользователя*",
-              ReplyMarkup.parseModeV2
-            )
-          }
+  getName: () => CONVERSATION_NAMES.USER_SET_PASSWORD,
+  getConversation:
+    (target: UserDto) =>
+    async (conversation: Conversation<MyContext>, ctx: MyContext) => {
+      await safeExternal(conversation, async () => {
+        const actor = ctx.session.user
+        if (
+          !actor?.roles.includes(ROLES.ADMIN) ||
+          actor._id === target._id ||
+          ctx.chat?.type !== "private" ||
+          !ctx.from
+        )
+          return
+        const setup = await getRequest<Setup>(
+          ctx,
+          "/users/" + target._id + "/password-setup"
+        )
+        if (
+          !Number.isSafeInteger(setup.expectedCredentialVersion) ||
+          setup.expectedCredentialVersion < 0 ||
+          !(
+            setup.expectedLogin === null ||
+            typeof setup.expectedLogin === "string"
+          )
+        )
+          throw new Error("Invalid password setup")
+        ctx.session.passwordInvitation = {
+          expectedLogin: setup.expectedLogin,
+          expectedCredentialVersion: setup.expectedCredentialVersion,
+          telegramUsername: setup.telegramUsername,
+          stage: "login",
+          target: target._id,
+          actor: actor._id,
+          chat: ctx.chat.id,
+          sender: ctx.from.id,
+          id: randomUUID(),
+          expires: Date.now() + 300000,
         }
-
-        return result
-          ? {
-              stepsBack: 2,
-            }
-          : undefined
-      }
-    }
-  },
+      }).catch(async () => {
+        await ctx.reply("Выдача временного пароля сейчас недоступна.")
+      })
+      return { closeMenu: true }
+    },
 }
-
 export default userSetPassword

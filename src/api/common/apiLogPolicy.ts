@@ -11,7 +11,7 @@ export function shouldLogBody(url?: string): boolean {
   const path = logPath(url)
   return (
     !!path &&
-    !/^\/(application-messages|telegram-contact|psychologists|therapy-requests|therapy-sessions)(\/|$)/.test(
+    !/^\/(users|application-messages|telegram-contact|psychologists|therapy-requests|therapy-sessions)(\/|$)/.test(
       path
     )
   )
