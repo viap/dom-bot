@@ -26,6 +26,7 @@ import type { PartialMenuBlockItemsProps } from "../types/menuBlockItemsProps"
 import {
   courseArchiveFields,
   idOrNull,
+  requestName,
   type CourseSelection,
 } from "./courseQueue"
 
@@ -58,7 +59,11 @@ export function courseCard(
     detail.status !== "archived" &&
     !detail.resumeTransition &&
     (!!selection.version || !!selection.handoff)
-  const transition = courseTransitionOffer(ctx, selection, detail)
+  const transition = courseTransitionOffer(
+    ctx,
+    selection,
+    "_id" in detail ? { ...detail, name: requestName(detail.name) } : detail
+  )
   if ("_id" in detail) {
     const roles = ctx.session.user?.roles ?? []
     const psychologist = detail.psychologist?.user
@@ -79,7 +84,7 @@ export function courseCard(
     }
     lines.push(
       getTextOfData("", {
-        Имя: snippet(detail.name, 160),
+        Имя: snippet(requestName(detail.name), 160),
         "Дата и время": Number.isFinite(Date.parse(detail.createdAt))
           ? getLocalDateString(detail.createdAt) +
             " в " +
@@ -116,7 +121,11 @@ export function courseCard(
     const props = [
       {
         _id: detail._id,
-        name: detail.name,
+        // The edit form submits a non-empty default when the name is skipped.
+        name:
+          selection.scope === SUBMENU_TYPES.ALL_THERAPY_REQUESTS
+            ? requestName(detail.name, "")
+            : requestName(detail.name),
         descr: detail.descr,
         ...(detail.psychologist?._id && {
           psychologist: { _id: detail.psychologist._id },
@@ -168,6 +177,8 @@ export function courseCard(
       }
     } else if (
       current &&
+      // A fresh read-only detail overrides a previously actionable selection.
+      detail.allowedActions.length > 0 &&
       detail.status === "pending" &&
       !detail.acceptancePending
     ) {

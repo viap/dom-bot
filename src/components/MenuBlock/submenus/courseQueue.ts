@@ -74,6 +74,9 @@ export function canReadCourseQueue(ctx: MyContext, scope: CourseQueueScope) {
   )
 }
 
+export const requestName = (value: unknown, fallback = "Без имени") =>
+  typeof value === "string" && value.trim() ? value : fallback
+
 const labelText = (text: string) =>
   Array.from(text.replace(/\s+/g, " ").trim()).slice(0, 42).join("")
 const dateText = (date?: string | null) =>
@@ -156,7 +159,7 @@ export async function loadCourseQueue(
             ? getAllTherapyRequests(ctx, filter)
             : getPsychologistTherapyRequests(ctx, filter))
         ).map((row) => ({
-          name: row.name,
+          name: requestName(row.name),
           createdAt: row.createdAt,
           origin: "заявка " + (dateText(row.createdAt) ?? "без даты"),
           id: row._id,
@@ -256,6 +259,7 @@ export function courseReadError(error: CourseFailure, queue = false): string {
 }
 
 function changedSelection(
+  ctx: MyContext,
   selection: CourseSelection,
   detail: ClientDetail | RequestDetail
 ): string | undefined {
@@ -298,7 +302,17 @@ function changedSelection(
       ? idOrNull(detail.therapyRequestId)
       : idOrNull(client.therapyRequest?._id)
     : idOrNull(detail.clientEntryId)
-  if (linkedId !== selection.linkedId || detail.caseCode !== selection.caseCode)
+  // An Admin may see a new problem on an otherwise identical read-only card.
+  const restrictedAdminView =
+    selection.scope === SUBMENU_TYPES.ALL_THERAPY_REQUESTS &&
+    ctx.session.user?.roles.includes(ROLES.ADMIN) &&
+    selection.caseCode === undefined &&
+    request?.caseCode !== undefined &&
+    request.allowedActions.length === 0
+  if (
+    linkedId !== selection.linkedId ||
+    (detail.caseCode !== selection.caseCode && !restrictedAdminView)
+  )
     return "Выбор устарел. Откройте карточку заново."
 }
 
@@ -320,7 +334,7 @@ export async function readSelectedCourse<T>(
     ctx,
     selection,
     async (detail) => {
-      const message = changedSelection(selection, detail)
+      const message = changedSelection(ctx, selection, detail)
       return message ? { message } : { value: await project(detail) }
     }
   )
