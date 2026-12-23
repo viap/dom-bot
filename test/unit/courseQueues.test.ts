@@ -209,6 +209,238 @@ function harness(
 }
 
 describe(
+  "general therapy requests for bot administrators",
+  { timeout: 10000 },
+  () => {
+    const generalPath = "/therapy-requests"
+    function websiteRequest(accepted = false) {
+      const row = {
+        _id: requestId,
+        name: "Передача с сайта",
+        psychologist: { _id: otherOwner },
+        createdAt: instant,
+        status: accepted ? "accepted" : "pending",
+        accepted,
+        clientEntryId: accepted ? entryId : null,
+      }
+      return {
+        row: accepted
+          ? { ...row, expectedVersion: version, allowedActions: ["archive"] }
+          : { ...row, allowedActions: [] },
+        detail: {
+          ...row,
+          therapyRequestId: requestId,
+          psychologistId: otherOwner,
+          expectedVersion: version,
+          allowedActions: accepted ? ["archive"] : [],
+          contacts: [],
+        },
+        broken: {
+          ...row,
+          caseCode: "REQUEST_LINK_INVALID",
+          allowedActions: [],
+          contacts: [],
+        },
+      }
+    }
+
+    for (const roles of [[ROLES.ADMIN], [ROLES.ADMIN, ROLES.PSYCHOLOGIST]]) {
+      for (const accepted of [false, true]) {
+        it(
+          "opens website requests in the general queue for " +
+            roles +
+            ", accepted=" +
+            accepted,
+          async (t) => {
+            const { row, detail, broken } = websiteRequest(accepted)
+            let damaged = false
+            const h = harness(
+              t,
+              (c, path) => {
+                if (path === generalPath) {
+                  assert.deepEqual(c.params, { accepted })
+                  return ok([row])
+                }
+                assert.equal(path, generalPath + "/" + requestId)
+                return ok(damaged ? broken : detail)
+              },
+              roles
+            )
+            await h.send(
+              "/menu",
+              "Заявки",
+              accepted ? "Принятые заявки" : "Новые заявки"
+            )
+            const label = h.screen().items[0].text
+            assert.match(label, /^Передача с сайта · заявка /)
+            await h.click("row0")
+            assert.match(h.screen().text, /Имя: Передача с сайта/)
+            assert.deepEqual(
+              h.screen().items.map((b) => b.text),
+              accepted ? ["В архив"] : []
+            )
+            damaged = true
+            await h.click("back")
+            assert.equal(h.screen().items[0].text, label)
+            await h.click("row0")
+            assert.match(h.screen().text, /Требуется проверка администратором/)
+            assert.deepEqual(h.screen().items, [])
+            assert.deepEqual(h.writes(), [])
+          }
+        )
+      }
+    }
+
+    for (const state of ["read-only", "broken"]) {
+      it(
+        "rejects a stale ordinary delete button after a " + state + " reread",
+        async (t) => {
+          const { detail, broken } = websiteRequest()
+          const ordinary = { ...detail, allowedActions: ["archive"] }
+          let reads = 0
+          const h = harness(
+            t,
+            (_c, path) => {
+              if (path === generalPath) return ok([ordinary])
+              assert.equal(path, generalPath + "/" + requestId)
+              if (++reads === 1) return ok(ordinary)
+              return ok(state === "broken" ? broken : detail)
+            },
+            [ROLES.ADMIN]
+          )
+          await h.send("/menu", "Заявки", "Новые заявки")
+          await h.click("row0")
+          const remove = h
+            .screen()
+            .items.find((b) => b.text.startsWith("Удалить заявку"))
+          assert.ok(remove)
+          await h.send(remove.text)
+          assert.ok(reads >= 2)
+          assert.match(h.messages(), /Действие больше не доступно/)
+          assert.deepEqual(h.writes(), [])
+        }
+      )
+    }
+
+    for (const change of [
+      "owner",
+      "entry",
+      "status",
+      "id",
+      "editor",
+      "deleted",
+      "forbidden",
+    ]) {
+      it(
+        "does not use a link error to bypass " + change + " checks",
+        async (t) => {
+          const { row, broken } = websiteRequest(true)
+          const h = harness(
+            t,
+            (c, path) => {
+              if (path === generalPath) return ok([row])
+              if (change === "deleted" || change === "forbidden")
+                return rejectHttp(c, change === "deleted" ? 404 : 403, {})
+              return ok({
+                ...broken,
+                descr: "PRIVATE_CARD",
+                ...(change === "owner" && { psychologist: { _id: ownerId } }),
+                ...(change === "entry" && { clientEntryId: second }),
+                ...(change === "status" && { status: "archived" }),
+                ...(change === "id" && { _id: second }),
+              })
+            },
+            [change === "editor" ? ROLES.EDITOR : ROLES.ADMIN]
+          )
+          await h.send("/menu", "Заявки", "Принятые заявки")
+          await h.click("row0")
+          assert.doesNotMatch(h.messages(), /PRIVATE|Требуется проверка/)
+          assert.match(
+            h.screen().text,
+            /устарел|архив|загрузить карточку|не найдена|ограничен/
+          )
+          assert.deepEqual(h.writes(), [])
+        }
+      )
+    }
+
+    for (const name of [undefined, "", "  ", 42]) {
+      it(
+        "keeps the display name out of description edits, name=" +
+          JSON.stringify(name),
+        async (t) => {
+          const unnamed = { ...request(), name }
+          const h = harness(
+            t,
+            (_c, path) =>
+              ok(
+                path === generalPath
+                  ? [{ ...unnamed, name: "Без имени" }]
+                  : unnamed
+              ),
+            [ROLES.ADMIN]
+          )
+          await h.send("/menu", "Заявки", "Новые заявки")
+          await h.click("row0")
+          assert.match(h.screen().text, /Имя: Без имени/)
+          await h.send("Редактировать заявку", "запрос >", "Новое описание")
+          assert.deepEqual(
+            h.writes().map(({ method, data }) => [method, data]),
+            [["put", { descr: "Новое описание" }]]
+          )
+        }
+      )
+
+      it(
+        "finds and opens the unnamed and neighbouring requests by ID, name=" +
+          JSON.stringify(name),
+        async (t) => {
+          const ordinary = request()
+          const unnamed = { ...request(second), name }
+          const h = harness(
+            t,
+            (_c, path) => {
+              if (path === generalPath) return ok([ordinary, unnamed])
+              return ok(
+                path === generalPath + "/" + second ? unnamed : ordinary
+              )
+            },
+            [ROLES.ADMIN]
+          )
+          await h.send("/menu", "Заявки", "Новые заявки")
+          assert.equal(h.screen().items.length, 2)
+          for (const [query, id] of [
+            ["без имени", second],
+            ["тестовая", requestId],
+          ]) {
+            await h.send(query)
+            assert.equal(h.screen().items.length, 1)
+            assert.ok(h.screen().items[0].text.toLowerCase().startsWith(query))
+            await h.click("row0")
+            assert.equal(
+              new URL(h.calls().at(-1)!.url!).pathname,
+              generalPath + "/" + id
+            )
+            assert.ok(
+              h
+                .screen()
+                .text.toLowerCase()
+                .includes("имя: " + query)
+            )
+            assert.ok(
+              h.screen().items.some((b) => b.text === "Закрыть до принятия")
+            )
+            await h.click("back")
+            await h.send("Очистить поиск")
+          }
+          assert.deepEqual(h.writes(), [])
+        }
+      )
+    }
+  }
+)
+
+describe(
   "course queues through Telegram and API boundaries",
   { timeout: 10000 },
   () => {
