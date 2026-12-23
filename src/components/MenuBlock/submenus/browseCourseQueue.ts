@@ -19,7 +19,7 @@ import type {
   MenuBlockItemsProps,
   PartialMenuBlockItemsProps,
 } from "../types/menuBlockItemsProps"
-import { courseCard, lastSessionDefaults } from "./courseCard"
+import { courseCard, courseHistory, lastSessionDefaults } from "./courseCard"
 import {
   canReadCourseQueue,
   courseReadError,
@@ -33,6 +33,7 @@ import {
 type CourseMenu = {
   items: PartialMenuBlockItemsProps[]
   content?: string
+  separateRequest?: string
   contentLink?: MenuBlockItemsProps["contentLink"]
   retainedContent?: true | string
 }
@@ -60,7 +61,8 @@ export async function loadCourseMenu(
   conversation: Conversation<MyContext>,
   ctx: MyContext,
   parent: MenuBlockItemsProps,
-  submenu: SUBMENU_TYPES
+  submenu: SUBMENU_TYPES,
+  headerLength: number
 ): Promise<CourseMenu> {
   if (isCourseQueue(submenu)) {
     if (!canReadCourseQueue(ctx, submenu))
@@ -96,33 +98,18 @@ export async function loadCourseMenu(
       sessionOrHistoryIndex
     )
 
-  const readCard = (current: MyContext) =>
-    readSelectedCourse(conversation, current, selection, (detail) =>
-      courseCard(
-        current,
-        selection,
-        detail,
-        submenu === SUBMENU_TYPES.COURSE_HISTORY ||
-          submenu === SUBMENU_TYPES.COURSE_HISTORY_EVENT
-      )
-    )
-  const current = await readCard(ctx)
-  if ("message" in current) return message(current.message)
-  const {
-    items,
-    text,
-    transition,
-    historyCount,
-    history,
-    sessionTarget,
-    retainedContent,
-    contentLink,
-  } = current.value
-
   if (submenu === SUBMENU_TYPES.COURSE_HISTORY) {
+    const result = await readSelectedCourse(
+      conversation,
+      ctx,
+      selection,
+      (detail) => courseHistory(detail).map(({ label }) => label)
+    )
+    if ("message" in result) return message(result.message)
+    const history = result.value
     if (!history.length) return message("История архива пуста.")
     return {
-      items: history.map(({ label }, index) => ({
+      items: history.map((label, index) => ({
         name: label,
         submenu: SUBMENU_TYPES.COURSE_HISTORY_EVENT,
         privateContent: true,
@@ -132,11 +119,21 @@ export async function loadCourseMenu(
     }
   }
   if (submenu === SUBMENU_TYPES.COURSE_HISTORY_EVENT) {
-    const event =
-      typeof sessionOrHistoryIndex === "number"
-        ? history[sessionOrHistoryIndex]
-        : undefined
-    if (!event || event.label !== parent.props?.[2])
+    const result = await readSelectedCourse(
+      conversation,
+      ctx,
+      selection,
+      (detail) => {
+        const event =
+          typeof sessionOrHistoryIndex === "number"
+            ? courseHistory(detail)[sessionOrHistoryIndex]
+            : undefined
+        return event?.label === parent.props?.[2] ? event : undefined
+      }
+    )
+    if ("message" in result) return message(result.message)
+    const event = result.value
+    if (!event)
       return {
         ...message("История изменилась. Откройте её заново."),
         retainedContent: true,
@@ -147,6 +144,25 @@ export async function loadCourseMenu(
       retainedContent: event.retainedContent,
     }
   }
+
+  const current = await readSelectedCourse(
+    conversation,
+    ctx,
+    selection,
+    (detail) => courseCard(ctx, selection, detail, headerLength)
+  )
+  if ("message" in current) return message(current.message)
+  const {
+    items,
+    text,
+    transition,
+    historyCount,
+    separateRequest,
+    sessionTarget,
+    retainedContent,
+    contentLink,
+  } = current.value
+
   const cardItems = items.map((item): PartialMenuBlockItemsProps => {
     if (item.submenu === SUBMENU_TYPES.PSYCHOLOGIST_CLIENT_THERAPY_SESSIONS)
       return {
@@ -157,14 +173,16 @@ export async function loadCourseMenu(
         props: [selection],
       }
     const guard = async (latest: MyContext) => {
-      const reread = await readCard(latest)
-      if (
-        "value" in reread &&
-        reread.value.items.some(
-          (action) => action.conversation === item.conversation
-        )
+      const reread = await readSelectedCourse(
+        conversation,
+        latest,
+        selection,
+        (detail) =>
+          courseCard(latest, selection, detail, headerLength).items.some(
+            (action) => action.conversation === item.conversation
+          )
       )
-        return true
+      if ("value" in reread && reread.value) return true
       await latest.reply(
         "message" in reread ? reread.message : "Действие больше не доступно."
       )
@@ -206,7 +224,13 @@ export async function loadCourseMenu(
     })
   if (transitionItem && transition?.command.action === "archive")
     cardItems.push(transitionItem)
-  return { content: text, contentLink, items: cardItems, retainedContent }
+  return {
+    content: text,
+    separateRequest,
+    contentLink,
+    items: cardItems,
+    retainedContent,
+  }
 }
 
 function canReadClientSessions(ctx: MyContext, selection: CourseSelection) {

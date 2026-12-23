@@ -7,6 +7,7 @@ import { currentUserAlias } from "@/common/consts/currentUserAlias"
 import type { ClientDetail, RequestDetail } from "@/common/dto/course.dto"
 import type { ClientDto } from "@/common/dto/client.dto"
 import type { TherapySessionDto } from "@/common/dto/therapySession.dto"
+import type { DataStructure } from "@/common/types/dataStructure"
 import type { MyContext } from "@/common/types/myContext"
 import { ROLES } from "@/common/enums/roles"
 import { SocialNetworks } from "@/common/enums/socialNetworks"
@@ -48,12 +49,14 @@ export function courseCard(
   ctx: MyContext,
   selection: CourseSelection,
   detail: ClientDetail | RequestDetail,
-  includeHistory = false
+  headerLength: number
 ) {
   const items: PartialMenuBlockItemsProps[] = []
   let sessionTarget: NewCourseSessionTarget | undefined
   let contentLink: PartialMenuBlockItemsProps["contentLink"]
-  const lines: Array<string | false | undefined> = []
+  let fields: DataStructure = {}
+  let contactsText: string | undefined
+  let requestText: string | undefined
   const current =
     detail.caseCode === undefined &&
     detail.status !== "archived" &&
@@ -82,42 +85,40 @@ export function courseCard(
           url: `https://wa.me/${phone.phoneE164.slice(1)}`,
         }
     }
-    lines.push(
-      getTextOfData("", {
-        Имя: snippet(requestName(detail.name), 160),
-        "Дата и время": Number.isFinite(Date.parse(detail.createdAt))
-          ? getLocalDateString(detail.createdAt) +
-            " в " +
-            getLocalTimeString(detail.createdAt)
-          : undefined,
-        Запрос:
-          snippet(detail.descr) ??
-          (selection.handoff ? "Заявитель не оставил комментарий" : undefined),
-        Специализация: snippet(detail.specialization, 150),
-        Формат:
-          detail.consultationFormat === "online"
-            ? "Онлайн"
-            : detail.consultationFormat === "in_person_tbilisi"
-            ? "Очно в Тбилиси"
-            : snippet(detail.consultationFormat, 150),
-        Пол: detail.clientGender && clientGenderLabels[detail.clientGender],
-        Категория:
-          detail.requestCategory &&
-          requestCategoryLabels[detail.requestCategory],
-        Психолог:
-          psychologist?.name &&
-          [
-            snippet(psychologist.name, 120),
-            psychologistTelegram && "@" + psychologistTelegram,
-          ]
-            .filter(Boolean)
-            .join(" · "),
-        "Заявка принята": detail.accepted ? "да" : "нет",
-      }),
-      selection.handoff
-        ? contacts.map(handoffContactText).filter(Boolean).join("\n")
-        : getTextOfContactsData(detail.contacts?.slice(0, 8) ?? [])
-    )
+    requestText = detail.descr
+    fields = {
+      Имя: snippet(requestName(detail.name), 160),
+      "Дата и время": Number.isFinite(Date.parse(detail.createdAt))
+        ? getLocalDateString(detail.createdAt) +
+          " в " +
+          getLocalTimeString(detail.createdAt)
+        : undefined,
+      Запрос:
+        requestText ??
+        (selection.handoff ? "Заявитель не оставил комментарий" : undefined),
+      Специализация: snippet(detail.specialization, 150),
+      Формат:
+        detail.consultationFormat === "online"
+          ? "Онлайн"
+          : detail.consultationFormat === "in_person_tbilisi"
+          ? "Очно в Тбилиси"
+          : snippet(detail.consultationFormat, 150),
+      Пол: detail.clientGender && clientGenderLabels[detail.clientGender],
+      Категория:
+        detail.requestCategory && requestCategoryLabels[detail.requestCategory],
+      Психолог:
+        psychologist?.name &&
+        [
+          snippet(psychologist.name, 120),
+          psychologistTelegram && "@" + psychologistTelegram,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      "Заявка принята": detail.accepted ? "да" : "нет",
+    }
+    contactsText = selection.handoff
+      ? contacts.map(handoffContactText).filter(Boolean).join("\n")
+      : getTextOfContactsData(detail.contacts?.slice(0, 8) ?? [])
     const props = [
       {
         _id: detail._id,
@@ -207,30 +208,29 @@ export function courseCard(
   } else if (detail.user) {
     const courseSessionCount =
       detail.caseCode === undefined ? detail.sessions.length : undefined
-    lines.push(
-      getTextOfData("", {
-        Имя: snippet(detail.user.name, 160),
-        Запрос: snippet(detail.therapyRequest?.descr),
-        Описание: snippet(detail.descr),
-        "Сессии с клиентом": detail.personSessionCount,
-        "Сессии курса": courseSessionCount,
-        "Часы курса":
-          detail.caseCode === undefined
-            ? Number(
-                (
-                  detail.sessions.reduce(
-                    (total, session) =>
-                      total +
-                      (Number.isFinite(session.duration)
-                        ? session.duration
-                        : 0),
-                    0
-                  ) / 60
-                ).toFixed(2)
-              )
-            : undefined,
-      }),
-      getTextOfContactsData(detail.user.contacts?.slice(0, 8) ?? [])
+    requestText = detail.therapyRequest?.descr
+    fields = {
+      Имя: snippet(detail.user.name, 160),
+      Запрос: requestText,
+      Описание: snippet(detail.descr),
+      "Сессии с клиентом": detail.personSessionCount,
+      "Сессии курса": courseSessionCount,
+      "Часы курса":
+        detail.caseCode === undefined
+          ? Number(
+              (
+                detail.sessions.reduce(
+                  (total, session) =>
+                    total +
+                    (Number.isFinite(session.duration) ? session.duration : 0),
+                  0
+                ) / 60
+              ).toFixed(2)
+            )
+          : undefined,
+    }
+    contactsText = getTextOfContactsData(
+      detail.user.contacts?.slice(0, 8) ?? []
     )
     const client = {
       user: { _id: detail.user._id, name: detail.user.name },
@@ -279,17 +279,32 @@ export function courseCard(
       : detail.resumeTransition?.action === "archive"
       ? "Архивирование не завершено. Откройте карточку заново или обратитесь к администратору."
       : ""
-  return {
-    contentLink,
-    text: [
-      [...lines, getTextOfData("", { Статус: status })]
+  const render = () =>
+    [
+      [
+        getTextOfData("", fields),
+        contactsText,
+        getTextOfData("", { Статус: status }),
+      ]
         .filter(Boolean)
         .join("\n"),
       archive,
       ReplyMarkup.escapeForParseModeV2(notice),
     ]
       .filter(Boolean)
-      .join(ReplyMarkup.doubleNewLine),
+      .join(ReplyMarkup.doubleNewLine)
+  let text = render()
+  let separateRequest: string | undefined
+  // Count the escaped card conservatively, including the heading added by MenuBlock.
+  if (requestText && headerLength + text.length > 4096) {
+    separateRequest = requestText
+    delete fields.Запрос
+    text = render()
+  }
+  return {
+    contentLink,
+    text,
+    separateRequest,
     retainedContent: comment
       ? getTextOfData("_id" in detail ? "Заявка" : "Карточка клиента", {
           Статус: status,
@@ -300,32 +315,33 @@ export function courseCard(
     sessionTarget,
     historyCount:
       detail.caseCode === undefined ? detail.history?.length ?? 0 : 0,
-    history:
-      includeHistory && detail.caseCode === undefined
-        ? (detail.history ?? []).map((event, i) => {
-            const action =
-              event.action === "archive" ? "В архив" : "Восстановление"
-            const date = Number.isFinite(Date.parse(event.at))
-              ? getLocalDateString(event.at)
-              : ""
-            return {
-              label: [action, date, i + 1].filter(Boolean).join(" · "),
-              text: getTextOfData("", {
-                Действие: action,
-                Дата: date || undefined,
-                Комментарий: event.comment || undefined,
-              }),
-              retainedContent: event.comment
-                ? getTextOfData("Событие архива", {
-                    Действие: action,
-                    Дата: date || undefined,
-                  })
-                : (true as const),
-            }
-          })
-        : [],
     items,
   }
+}
+
+export function courseHistory(detail: ClientDetail | RequestDetail) {
+  return detail.caseCode === undefined
+    ? (detail.history ?? []).map((event, i) => {
+        const action = event.action === "archive" ? "В архив" : "Восстановление"
+        const date = Number.isFinite(Date.parse(event.at))
+          ? getLocalDateString(event.at)
+          : ""
+        return {
+          label: [action, date, i + 1].filter(Boolean).join(" · "),
+          text: getTextOfData("", {
+            Действие: action,
+            Дата: date || undefined,
+            Комментарий: event.comment || undefined,
+          }),
+          retainedContent: event.comment
+            ? getTextOfData("Событие архива", {
+                Действие: action,
+                Дата: date || undefined,
+              })
+            : (true as const),
+        }
+      })
+    : []
 }
 
 export function handoffContactText(contact: RequestDetail["directContact"]) {
