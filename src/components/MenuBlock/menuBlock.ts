@@ -11,6 +11,7 @@ import { InlineKeyboard, Keyboard } from "grammy"
 import { ACTION_BUTTON_TEXTS } from "@/common/enums/actionButtonTexts"
 import { BOT_ERRORS } from "@/common/enums/botErrors"
 import { ROLES } from "@/common/enums/roles"
+import { throwIfUpdateReleased } from "@/common/middlewares/updateWatchdog"
 import { MyContext } from "@/common/types/myContext"
 import { ReplyMarkup } from "@/common/utils/replyMarkup"
 import toFirstCapitalLetter from "@/common/utils/toFirstCapitalLetter"
@@ -61,6 +62,23 @@ const defaultMenuOptions: MenuBlockOptions = {
   columns: 1,
   withSearch: false,
 }
+function splitRequest(text: string): string[] {
+  const chars = Array.from(text)
+  const parts: string[] = []
+  // Leave room for the part label and keep trailing whitespace after the next label.
+  const limit = 4000
+  for (let start = 0; start < chars.length; ) {
+    let end = Math.min(start + limit, chars.length)
+    if (end < chars.length) {
+      while (end > start && /\s/.test(chars[end - 1])) end--
+      if (end === start) end = start + limit
+    }
+    parts.push(chars.slice(start, end).join(""))
+    start = end
+  }
+  return parts
+}
+
 export default class MenuBlock {
   static getPreparedMenu(
     sourceMenu: PartialMenuBlockItemsProps,
@@ -280,14 +298,28 @@ export default class MenuBlock {
       submenu === SUBMENU_TYPES.COURSE_SESSIONS ||
       submenu === SUBMENU_TYPES.COURSE_SESSION
     ) {
+      let headerLength = 0
+      if (submenu === SUBMENU_TYPES.COURSE_CARD) {
+        // A failed reload must not display the previously selected request or actions.
+        delete parent.content
+        delete parent.separateRequest
+        delete parent.contentLink
+        delete parent.retainedContent
+        parent.items = []
+        const heading = this.getItemHeading(parent)
+        if (heading)
+          headerLength = heading.length + ReplyMarkup.doubleNewLine.length
+      }
       const course = await loadCourseMenu(
         this.conversation,
         this.ctx,
         parent,
-        submenu
+        submenu,
+        headerLength
       )
       items = course.items
       parent.content = course.content
+      parent.separateRequest = course.separateRequest
       parent.contentLink = course.contentLink
       parent.retainedContent = course.retainedContent
     }
@@ -331,7 +363,7 @@ export default class MenuBlock {
     return result.reverse().map(toFirstCapitalLetter).join(" > ")
   }
 
-  getItemContent(item: MenuBlockItemsProps = this.current) {
+  private getItemHeading(item: MenuBlockItemsProps) {
     const filterValue = this.itemsParams.filter
       ? `🔎 по "${this.itemsParams.filter}"`
       : "🔍"
@@ -340,14 +372,16 @@ export default class MenuBlock {
       ? (item.name ? ", " : "") + filterValue
       : ""
 
-    const itemContent =
-      item.name || searchText
-        ? [
-            ReplyMarkup.escapeForParseModeV2(
-              toFirstCapitalLetter(item.name) + searchText + ":"
-            ),
-          ]
-        : []
+    return item.name || searchText
+      ? ReplyMarkup.escapeForParseModeV2(
+          toFirstCapitalLetter(item.name) + searchText + ":"
+        )
+      : ""
+  }
+
+  getItemContent(item: MenuBlockItemsProps = this.current) {
+    const heading = this.getItemHeading(item)
+    const itemContent = heading ? [heading] : []
 
     if (item.content) {
       itemContent.push(
@@ -399,6 +433,19 @@ export default class MenuBlock {
       ...ReplyMarkup.oneTime,
     }
     const contentLink = privateContent ? this.current.contentLink : undefined
+    if (this.current.separateRequest) {
+      const parts = splitRequest(this.current.separateRequest)
+      for (const [index, part] of parts.entries()) {
+        const label =
+          parts.length === 1
+            ? "Запрос:"
+            : `Запрос · ${index + 1} из ${parts.length}`
+        throwIfUpdateReleased(this.ctx)
+        await this.ctx.reply(label + "\n" + part)
+      }
+    }
+    if (this.current.submenu === SUBMENU_TYPES.COURSE_CARD)
+      throwIfUpdateReleased(this.ctx)
     const message = await this.ctx.reply(replyContentWithButtons, {
       ...(contentLink
         ? {
@@ -419,8 +466,10 @@ export default class MenuBlock {
         )
       })
     }
-    if (contentLink)
+    if (contentLink) {
+      throwIfUpdateReleased(this.ctx)
       await this.ctx.reply("Действия с заявкой", navigationMarkup)
+    }
   }
 
   private async readMenuInput() {

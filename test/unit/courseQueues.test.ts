@@ -112,7 +112,9 @@ function harness(
     path: string
   ) => { status: number; data: unknown },
   roles = [ROLES.PSYCHOLOGIST],
-  failTelegram?: Parameters<typeof installTelegramApiRecorder>[1]
+  telegramOptions?: Parameters<typeof installTelegramApiRecorder>[1] & {
+    updateTimeoutMs?: number
+  }
 ) {
   const previous = process.env.API_URL
   process.env.API_URL = "http://stage4c.test"
@@ -132,6 +134,7 @@ function harness(
   const bot = createDomBot({
     token: "123:test",
     sessionStorage: storage,
+    updateTimeoutMs: telegramOptions?.updateTimeoutMs,
     botConfig: {
       botInfo: {
         id: 123,
@@ -152,10 +155,11 @@ function harness(
       await next()
     },
   })
-  const telegram = installTelegramApiRecorder(bot, failTelegram)
+  const telegram = installTelegramApiRecorder(bot, telegramOptions)
   const messages = () => telegram.byMethod("sendMessage")
   const screen = (id?: number) => recordedReplyScreen(messages(), id)
   return {
+    bot,
     send: async (...texts: string[]) => {
       for (const text of texts)
         await bot.handleUpdate(messageUpdate(text, { updateId: ++updateId }))
@@ -439,6 +443,260 @@ describe(
     }
   }
 )
+
+const requestParts = (h: ReturnType<typeof harness>) =>
+  h
+    .sentMessages()
+    .filter(({ payload }) => /^Запрос(:| · )/.test(String(payload.text)))
+
+describe("full therapy request text", { timeout: 10000 }, () => {
+  for (const length of [700, 701, 1000]) {
+    it(`shows all ${length} characters in the request and linked client cards`, async (t) => {
+      const descr = "я".repeat(length - 6) + " конец"
+      const row = { ...request(), descr }
+      const client = {
+        ...card(entryId),
+        therapyRequest: row,
+        therapyRequestId: requestId,
+        descr: "д".repeat(701),
+      }
+      const h = harness(t, (_, path) => {
+        if (path.endsWith("/me")) return ok([row])
+        if (path.endsWith("/clients")) return ok([client])
+        return ok(path.endsWith(requestId) ? row : client)
+      })
+      await h.send("/menu", "Мои заявки", "Новые заявки")
+      await h.click("row0")
+      assert.ok(h.screen().text.includes("Запрос: " + descr))
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      assert.ok(h.screen().text.includes("Запрос: " + descr))
+      assert.ok(h.screen().text.includes("Описание: " + "д".repeat(700) + "…"))
+      assert.equal(requestParts(h).length, 0)
+    })
+  }
+
+  it("counts the escaped heading and separator at 4096 and 4097, then reloads a short request", async (t) => {
+    const row = { ...request(), name: "Имя [тест]", descr: "я" }
+    const h = harness(t, (_, path) => ok(path.endsWith("/me") ? [row] : row))
+    await h.send("/menu", "Мои заявки", "Новые заявки")
+    await h.click("row0")
+    row.descr += "я".repeat(4096 - h.screen().rawText.length)
+    await h.click("back")
+    await h.click("row0")
+    assert.equal(h.screen().rawText.length, 4096)
+    assert.equal(requestParts(h).length, 0)
+    row.descr += "ю"
+    await h.click("back")
+    await h.click("row0")
+    assert.equal(h.sentMessages().at(-2)!.payload.text, "Запрос:\n" + row.descr)
+    assert.doesNotMatch(h.screen().text, /Запрос:/)
+    assert.match(h.screen().text, /Статус:/)
+    row.descr = "Снова короткий"
+    await h.click("back")
+    await h.click("row0")
+    assert.match(h.screen().text, /Запрос: Снова короткий/)
+    assert.equal(requestParts(h).length, 1)
+  })
+
+  it("leaves room for contacts even when a request placeholder would overflow", async (t) => {
+    const contact = { network: "telegram", username: "abc" }
+    const row = {
+      ...request(),
+      contacts: [contact],
+      descr: undefined as string | undefined,
+    }
+    const h = harness(t, (_, path) => ok(path.endsWith("/me") ? [row] : row))
+    await h.send("/menu", "Мои заявки", "Новые заявки")
+    await h.click("row0")
+    contact.username += "а".repeat(4096 - h.screen().rawText.length)
+    row.descr = "Полный текст"
+    await h.click("back")
+    await h.click("row0")
+    assert.equal(h.screen().rawText.length, 4096)
+    assert.ok(h.screen().text.includes(contact.username))
+    assert.equal(requestParts(h)[0]?.payload.text, "Запрос:\nПолный текст")
+  })
+
+  it("sends plain Unicode parts once before the WhatsApp card and its menu", async (t) => {
+    const descr =
+      "я".repeat(3998) + "🙂\n\n" + "*[текст]_!".repeat(500) + " конец"
+    const row = {
+      ...request(),
+      descr,
+      handoffSelection: { owner: ownerId.toLowerCase(), revision: 3 },
+      directContact: {
+        type: "phone",
+        phoneE164: "+995555123456",
+        whatsappAvailable: true,
+      },
+    }
+    const h = harness(t, (_, path) => ok(path.endsWith("/me") ? [row] : row))
+    await h.send("/menu")
+    await h.clickAssignment(requestId, 3)
+    const parts = requestParts(h)
+    assert.equal(parts.length, 3)
+    assert.deepEqual(h.sentMessages().slice(-5, -2), parts)
+    const content = parts.map(({ payload }, i) => {
+      const text = String(payload.text)
+      const prefix = `Запрос · ${i + 1} из 3\n`
+      assert.ok(text.startsWith(prefix))
+      assert.ok(Array.from(text).length <= 4096)
+      assert.equal(payload.parse_mode, undefined)
+      assert.equal(payload.reply_markup, undefined)
+      return text.slice(prefix.length)
+    })
+    assert.ok(content[1].startsWith("\n\n"))
+    assert.equal(content.join(""), descr)
+    const detail = h.sentMessages().at(-2)!.payload
+    assert.doesNotMatch(String(detail.text), /Запрос|текст/)
+    assert.equal(
+      (detail.reply_markup as InlineKeyboard).inline_keyboard.length,
+      1
+    )
+    assert.match(h.screen().text, /Действия с заявкой/)
+    assert.ok(h.screen().items.some(({ text }) => text.startsWith("Принять")))
+    await h.click("back")
+    assert.equal(requestParts(h).length, 3)
+    assert.equal(h.messages().match(/Действия с заявкой/g)?.length, 1)
+    assert.equal(h.allCalls().match(/Открыть WhatsApp/g)?.length, 1)
+  })
+
+  it("stops before the action card when the second part fails", async (t) => {
+    const row = { ...request(), descr: "ю".repeat(9000) }
+    const h = harness(
+      t,
+      (_, path) => ok(path.endsWith("/me") ? [row] : row),
+      undefined,
+      {
+        fail: ({ payload }) =>
+          String(payload.text).startsWith("Запрос · 2 из")
+            ? new Error("part failed")
+            : undefined,
+      }
+    )
+    await h.send("/menu", "Мои заявки", "Новые заявки")
+    assert.equal(requestParts(h).length, 0)
+    await assert.rejects(h.click("row0"), /part failed/)
+    assert.equal(requestParts(h).length, 2)
+    assert.doesNotMatch(h.allCalls(), /Принять заявку|Запрос · 3 из/)
+  })
+
+  for (const [delayedText, sentParts, failedDecline] of [
+    ["⏳ Загрузка...", 0, false],
+    ["Запрос · 1 из 2", 1, false],
+    ["Запрос · 2 из 2", 2, false],
+    ["*Статус*", 2, false],
+    ["Запрос · 1 из 2", 3, true],
+  ] as const) {
+    const flow = failedDecline ? "after a failed decline" : "on opening"
+    it(`stops after the watchdog releases a send containing ${delayedText} ${flow}`, async (t) => {
+      const row = {
+        ...request(),
+        descr: "я".repeat(5000),
+        handoffSelection: { owner: ownerId.toLowerCase(), revision: 3 },
+        directContact: {
+          type: "phone",
+          phoneE164: "+995555123456",
+          whatsappAvailable: true,
+        },
+      }
+      const h = harness(
+        t,
+        (config, path) =>
+          config.method === "post"
+            ? rejectHttp(config, 503, {})
+            : ok(path.endsWith("/me") ? [row] : row),
+        undefined,
+        { updateTimeoutMs: 150 }
+      )
+      await h.send("/menu", "Мои заявки", "Новые заявки")
+
+      if (failedDecline) {
+        await h.click("row0")
+        await h.click("action1")
+        assert.match(h.screen().text, /Отклонить заявку и вернуть/)
+      }
+
+      // The watchdog timer is unref'd in production.
+      const keepAlive = setInterval(() => undefined, 100)
+      const response = Promise.withResolvers<void>()
+      const finished = Promise.withResolvers<void>()
+      t.after(() => {
+        clearInterval(keepAlive)
+        response.resolve()
+      })
+      const errors = t.mock.method(console, "error", () => undefined)
+      t.mock.method(console, "warn", (message: string) => {
+        if (message.startsWith("[updateWatchdog]")) finished.resolve()
+      })
+      let delayed = false
+      h.bot.api.config.use(async (prev, method, payload, signal) => {
+        const result = await prev(method, payload, signal)
+        if (
+          !delayed &&
+          method === "sendMessage" &&
+          "text" in payload &&
+          String(payload.text).includes(delayedText)
+        ) {
+          delayed = true
+          await response.promise
+        }
+        return result
+      })
+
+      await h.click("row0")
+      if (failedDecline) assert.equal(h.writes().length, 1)
+      assert.ok(delayed)
+      assert.match(
+        errors.mock.calls[0].arguments[0],
+        /update released after timeout/
+      )
+      assert.equal(requestParts(h).length, sentParts)
+      h.actor.roles = [ROLES.USER]
+      await h.send("/menu")
+      const count = h.sentMessages().length
+      response.resolve()
+      await finished.promise
+      assert.equal(h.sentMessages().length, count)
+      assert.equal(requestParts(h).length, sentParts)
+      assert.equal(h.storage.read("101/201")?.courseDetailMessageId, undefined)
+    })
+  }
+
+  it("keeps a changed request out of both history screens and the replay log", async (t) => {
+    const row = { ...request(requestId, "archived"), descr: "ю".repeat(5000) }
+    const h = harness(t, (_, path) =>
+      ok(path.endsWith("/me") ? [{ ...row }] : { ...row })
+    )
+    await h.send("/menu", "Мои заявки", "Архив")
+    assert.equal(requestParts(h).length, 0)
+    await h.click("row0")
+    assert.equal(requestParts(h).length, 2)
+    row.descr = "HISTORYMARKER" + row.descr
+    await h.click("history")
+    await h.click("event0")
+    assert.match(h.screen().text, /PRIVATE_HISTORY/)
+    assert.equal(requestParts(h).length, 2)
+    assert.doesNotMatch(h.messages(), /HISTORYMARKER/)
+    assert.doesNotMatch(
+      JSON.stringify(h.storage.read("101/201")),
+      /HISTORYMARKER/
+    )
+  })
+
+  it("does not send a long request after the selection changes", async (t) => {
+    const row = { ...request(), descr: "з".repeat(5000) }
+    const h = harness(t, (_, path) =>
+      ok(path.endsWith("/me") ? [row] : { ...row, psychologistId: otherOwner })
+    )
+    await h.send("/menu", "Мои заявки", "Новые заявки")
+    await h.click("row0")
+    assert.match(h.screen().text, /Выбор устарел/)
+    assert.equal(requestParts(h).length, 0)
+    assert.doesNotMatch(h.messages(), /з{10}/)
+  })
+})
 
 describe(
   "course queues through Telegram and API boundaries",

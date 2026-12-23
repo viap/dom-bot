@@ -4,7 +4,9 @@ import { Context, NextFunction } from "grammy"
 
 export const UPDATE_WATCHDOG_MS = 5 * 60 * 1000
 
-const releasedUpdates = new WeakSet<Context>()
+// grammY creates one Api per update. Replayed conversation contexts share
+// that Api even when a nested dialog leaves the menu with an older Context.
+const releasedUpdates = new WeakSet<Context["api"]>()
 // ponytail: in-memory and per process, lost on restart (a stuck log then hangs
 // once more and gets released again). Known limits: an update that never
 // settles keeps its context in memory until restart, and a hang inside the
@@ -18,7 +20,11 @@ class ReleasedUpdateError extends Error {
 }
 
 export function isReleasedUpdate(ctx: Context): boolean {
-  return releasedUpdates.has(ctx)
+  return releasedUpdates.has(ctx.api)
+}
+
+export function throwIfUpdateReleased(ctx: Context): void {
+  if (isReleasedUpdate(ctx)) throw new ReleasedUpdateError()
 }
 
 // sequentialize() holds a user's update queue until their current update
@@ -40,7 +46,7 @@ export function createUpdateWatchdog(timeoutMs = UPDATE_WATCHDOG_MS) {
     try {
       if ((await Promise.race([task, timedOut])) !== "timeout") return
 
-      releasedUpdates.add(ctx)
+      releasedUpdates.add(ctx.api)
       const key = getSessionKey(ctx)
       if (key) releasedSessionKeys.add(key)
 
@@ -78,9 +84,7 @@ export async function skipSessionWriteIfReleased(
   next: NextFunction
 ): Promise<void> {
   await next()
-  if (isReleasedUpdate(ctx)) {
-    throw new ReleasedUpdateError()
-  }
+  throwIfUpdateReleased(ctx)
 }
 
 // True once per released user/chat; used to exit the conversation whose
