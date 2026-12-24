@@ -3,7 +3,10 @@ import { BOT_COMMANDS } from "../enums/botCommands"
 import { MyContext } from "../types/myContext"
 
 export function getLeadingCommand(ctx: MyContext): string | undefined {
-  const parsed = getLeadingCommandParts(ctx)
+  const parsed = getLeadingCommandParts(
+    ctx.message?.text,
+    ctx.message?.entities
+  )
   if (!parsed || isCommandAddressedToOtherBot(ctx)) {
     return undefined
   }
@@ -12,7 +15,10 @@ export function getLeadingCommand(ctx: MyContext): string | undefined {
 }
 
 export function isCommandAddressedToOtherBot(ctx: MyContext): boolean {
-  const parsed = getLeadingCommandParts(ctx)
+  const msg = ctx.message ?? ctx.editedMessage
+  const parsed = msg?.text
+    ? getLeadingCommandParts(msg.text, msg.entities)
+    : getLeadingCommandParts(msg?.caption, msg?.caption_entities)
   return Boolean(
     parsed?.targetBot &&
       ctx.me?.username &&
@@ -21,10 +27,10 @@ export function isCommandAddressedToOtherBot(ctx: MyContext): boolean {
 }
 
 function getLeadingCommandParts(
-  ctx: MyContext
+  message = "",
+  entities?: { type: string; offset: number; length: number }[]
 ): { command: string; targetBot?: string } | undefined {
-  const message = ctx.message?.text || ""
-  const leadingBotCommandEntity = ctx.message?.entities?.find(
+  const leadingBotCommandEntity = entities?.find(
     (entity) => entity.type === "bot_command" && entity.offset === 0
   )
 

@@ -16,7 +16,14 @@ import {
   retryCourseDetailCleanup,
 } from "@/common/utils/closeCourseDetailMessage"
 import { CONVERSATION_NAMES } from "@/conversations/enums/conversationNames"
-import { consumeReleasedSessionKey } from "@/common/middlewares/updateWatchdog"
+import {
+  markResetDelivery,
+  routePasswordReset,
+} from "@/common/middlewares/passwordMenuReset"
+import {
+  consumeReleasedSessionKey,
+  throwIfUpdateReleased,
+} from "@/common/middlewares/updateWatchdog"
 import { NextFunction } from "grammy"
 
 const EXPLICIT_RECOVERY_COMMANDS = new Set<string>([
@@ -32,6 +39,7 @@ export function createInteractionRecoveryGate(conversationVersion: number) {
     const released = consumeReleasedSessionKey(ctx)
     const user = ctx.session.user
     if (!user) {
+      if (ctx.session.awaitingPasswordMenuReset) return
       await next()
       return
     }
@@ -57,16 +65,25 @@ export function createInteractionRecoveryGate(conversationVersion: number) {
       stuckConversation
     const command = getLeadingCommand(ctx)
     await retryCourseDetailCleanup(ctx)
+    throwIfUpdateReleased(ctx)
+    const closeForReset =
+      ctx.session.awaitingPasswordMenuReset &&
+      (previous?.accessKey === undefined || accessMismatch)
     const detailMessageId = ctx.session.courseDetailMessageId
     if (
       detailMessageId !== undefined &&
-      (reset || command === BOT_COMMANDS.MENU || command === BOT_COMMANDS.START)
+      (reset ||
+        closeForReset ||
+        command === BOT_COMMANDS.MENU ||
+        command === BOT_COMMANDS.START)
     ) {
       await closeCourseDetailMessage(
         ctx,
         ctx.api,
         detailMessageId,
-        reset ? undefined : ctx.session.courseDetailRetainedContent
+        reset || closeForReset
+          ? undefined
+          : ctx.session.courseDetailRetainedContent
       )
     }
     let pending = previous?.pendingRecovery
@@ -98,7 +115,8 @@ export function createInteractionRecoveryGate(conversationVersion: number) {
     }
     Object.assign(ctx.session, { interactionState })
 
-    await next()
+    throwIfUpdateReleased(ctx)
+    await routePasswordReset(ctx, next, active, reset)
   }
 }
 
@@ -142,17 +160,21 @@ export async function dispatchPendingRecovery(
     await acknowledgeCallback(ctx)
     try {
       delete ctx.session.menuDeepLink
+      throwIfUpdateReleased(ctx)
       await ctx.reply(getRecoveryText(pending))
+      throwIfUpdateReleased(ctx)
       const callbackData = parseCallbackData(ctx.callbackQuery.data)
       const handled = callbackData
         ? await handleCallbackData(ctx, callbackData)
         : false
 
+      throwIfUpdateReleased(ctx)
       if (!handled) {
         await ctx.conversation.enter(CONVERSATION_NAMES.SELECT_MENU_ITEM, {
           overwrite: true,
         })
       }
+      throwIfUpdateReleased(ctx)
       clearPendingRecovery(ctx)
     } catch (error) {
       console.error(
@@ -167,10 +189,14 @@ export async function dispatchPendingRecovery(
   delete ctx.session.menuDeepLink
 
   try {
+    throwIfUpdateReleased(ctx)
     await ctx.reply(getRecoveryText(pending))
+    throwIfUpdateReleased(ctx)
     await ctx.conversation.enter(CONVERSATION_NAMES.SELECT_MENU_ITEM, {
       overwrite: true,
     })
+    throwIfUpdateReleased(ctx)
+    markResetDelivery(ctx, BOT_COMMANDS.MENU)
     clearPendingRecovery(ctx)
   } catch (error) {
     console.error(

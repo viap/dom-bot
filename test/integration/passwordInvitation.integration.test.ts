@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs"
 import { test } from "node:test"
 import { createConnection } from "mongoose"
 import { MongoDBAdapter } from "@grammyjs/storage-mongodb"
+import { createApplicationMessageReplyMiddleware } from "@/common/middlewares/applicationMessageReply"
+import { noThreads, foreignUpdate } from "../helpers/menuRecovery"
 import { createDomBot } from "@/createDomBot"
 import { SessionData } from "@/common/types/sessionData"
 import { ROLES } from "@/common/enums/roles"
@@ -32,6 +34,8 @@ test(
     const collection = getSessions(db),
       storage = new MongoDBAdapter<SessionData>({ collection })
     const target = makeUser({ _id: "target", name: "Target" })
+    let rejectDelete = false
+    const publicCalls: unknown[] = []
     let roles = [ROLES.ADMIN],
       version = 0,
       fail = false,
@@ -76,7 +80,7 @@ test(
       if (c.method === "put") {
         if (fail) throw new Error("Uncertain test response")
         const body = JSON.parse(c.data)
-        assert.equal(body.password, secret)
+        assert.ok(body.password === secret)
         if (body.expectedCredentialVersion !== version)
           throw new Error("Stale credential version")
         assert.equal(body.expectedLogin, savedLogin)
@@ -109,13 +113,24 @@ test(
           ctx.session.token = "test"
           await next()
         },
-        applicationReplyMiddleware: async (_ctx, next) => next(),
+        applicationReplyMiddleware: createApplicationMessageReplyMiddleware({
+          listThreads: async (input) => {
+            publicCalls.push(input)
+            return noThreads
+          },
+          receiveReply: async (input) => {
+            publicCalls.push(input)
+            return { accepted: false }
+          },
+        }),
       })
       const output = installTelegramApiRecorder(bot, {
         fail: (call) =>
-          loseConfirmation &&
-          call.method === "sendMessage" &&
-          String(call.payload.text).startsWith("Временный пароль назначен.")
+          rejectDelete && call.method === "deleteMessage"
+            ? new Error("cannot delete")
+            : loseConfirmation &&
+              call.method === "sendMessage" &&
+              String(call.payload.text).startsWith("Временный пароль назначен.")
             ? new Error("Confirmation acknowledgement lost")
             : undefined,
       })
@@ -293,15 +308,87 @@ test(
     const stale = await open()
     await send("Отмена")
     await openLogin()
-    await send(secret, { reply_to_message: stale })
-    assert.equal(version, 5)
-    await send(secret, {
-      reply_to_message: {
+    const quoted: number[] = []
+    const foreignInput = async (reply?: typeof stale) => {
+      for (const marked of [true, false]) {
+        const event = foreignUpdate(
+          ++n,
+          false,
+          false,
+          marked,
+          marked ? " " + secret : ""
+        )
+        if (reply) Object.assign(event.message!, { reply_to_message: reply })
+        const before = (await storage.read("101/201"))!
+        const start = output.calls.length
+        const requests = api.calls.length
+        rejectDelete = true
+        await bot.handleUpdate(event)
+        rejectDelete = false
+        assert.equal(api.calls.length, requests)
+        assert.deepEqual(
+          output.calls.slice(start).map((call) => call.method),
+          ["deleteMessage"]
+        )
+        assert.ok(await storage.read("password-input/201/" + n))
+        assert.deepEqual(await storage.read("101/201"), before)
+        quoted.push(n)
+      }
+    }
+    for (const stage of ["login", "password"]) {
+      const before = (await storage.read("101/201"))!.passwordInvitation!
+      assert.equal(before.stage, stage)
+      const start = output.byMethod("sendMessage").length
+      for (const text of [
+        stale.text,
+        "Введите логин для панели.",
+        "Выдача временного пароля DOM #legacy",
+        "1/1 | Введите ПАРОЛЬ",
+        "1/1 | Введите ПАРОЛЬ для TEST",
+      ]) {
+        const old = { ...stale, text }
+        await send(secret, { reply_to_message: old })
+        await foreignInput(old)
+      }
+      await foreignInput()
+      await foreignInput({
         ...stale,
-        text: "Выдача временного пароля DOM #legacy",
-      },
-    })
-    assert.equal(version, 5)
+        message_id: before.messageId!,
+        text: stage === "login" ? "Введите логин для панели." : stale.text,
+      })
+      assert.equal(output.byMethod("sendMessage").length, start)
+      assert.deepEqual(
+        (await storage.read("101/201"))!.passwordInvitation,
+        before
+      )
+      assert.equal(version, 5)
+      if (stage === "login") await send("manual_login")
+    }
+    await send(secret, { reply_to_message: await currentPrompt() })
+    assert.equal(version, 6)
+    for (const invalid of [
+      "missing id",
+      "self target",
+      "wrong sender",
+      "wrong chat",
+      "wrong stage",
+    ]) {
+      const reply = await open()
+      const state = (await storage.read("101/201"))!
+      const invitation = state.passwordInvitation!
+      if (invalid === "missing id") delete invitation.messageId
+      if (invalid === "self target") invitation.target = invitation.actor
+      if (invalid === "wrong sender") invitation.sender++
+      if (invalid === "wrong chat") invitation.chat++
+      if (invalid === "wrong stage") invitation.stage = "login"
+      await storage.write("101/201", state)
+      await send(secret, { reply_to_message: reply })
+      assert.equal(version, 6)
+      assert.equal(
+        (await storage.read("101/201"))?.passwordInvitation,
+        undefined
+      )
+    }
     const previousPrompt = await open()
     const olderSession = (await storage.read("101/201"))!
     olderSession.interactionState = { conversationVersion: 21 }
@@ -315,19 +402,36 @@ test(
       },
     })
     assert.equal((await storage.read("101/201"))!.passwordInvitation, undefined)
-    assert.equal(version, 5)
+    assert.equal(version, 6)
     // Captured by driving the v20 Bot through /menu -> Пользователи -> Legacy Target -> Установить пароль.
     const legacy = JSON.parse(
       readFileSync("test/integration/password-menu-v20.json", "utf8")
     )
     assert.ok(JSON.stringify(legacy.conversation).includes("Введите *ПАРОЛЬ*"))
     await storage.write("101/201", legacy)
-    await send(secret)
+    await foreignInput()
+    await send(secret, { quote: { text: secret } })
     assert.equal(
-      ((await storage.read("101/201")) as any)?.conversation,
-      undefined
+      (await storage.read("101/201"))?.awaitingPasswordMenuReset,
+      true
     )
-    await pressStaleButton()
+    await foreignInput()
+    rejectDelete = true
+    await send(secret)
+    rejectDelete = false
+    await foreignInput()
+    const recovered = await storage.read("101/201")
+    assert.equal(recovered?.passwordResetScreen, "menu")
+    assert.equal(
+      output.byMethod("sendMessage").at(-1)?.payload.text,
+      "Основное меню:"
+    )
+    const beforeCallback = output.calls.length
+    await bot.handleUpdate(callbackUpdate("stale", { updateId: ++n }))
+    assert.deepEqual(
+      output.calls.slice(beforeCallback).map((c) => c.method),
+      ["answerCallbackQuery"]
+    )
     assert.equal(
       (await storage.read("101/201"))?.awaitingPasswordMenuReset,
       true
@@ -336,6 +440,13 @@ test(
     // the rendered prompt. A late reply must leave the new menu/form intact.
     await send("/menu")
     ;({ bot, output } = start())
+    for (const message_id of quoted) {
+      await send("quoted foreign input", {
+        reply_to_message: { message_id, text: "/Example@OtherBot " + secret },
+        quote: { text: secret },
+      })
+    }
+    assert.equal(output.calls.length, 0)
     const previousVersion = version
     const oldPrompt = {
       message_id: 57,
@@ -401,5 +512,12 @@ test(
       false
     )
     assert.equal(JSON.stringify(logs).includes(secret), false)
+    assert.equal(JSON.stringify(publicCalls).includes(secret), false)
+    assert.equal(
+      JSON.stringify(api.calls.filter((c) => c.method !== "put")).includes(
+        secret
+      ),
+      false
+    )
   }
 )

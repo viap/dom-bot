@@ -1,3 +1,8 @@
+import { createTelegramContactLinkMiddleware } from "@/common/middlewares/telegramContactLink"
+import { sessionInit } from "@/createDomBot"
+import { SessionData } from "@/common/types/sessionData"
+import { CloningSessionStorage } from "../helpers/cloningSessionStorage"
+import { botInfo, key, noThreads, recoveryBot } from "../helpers/menuRecovery"
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import {
@@ -932,5 +937,273 @@ describe("application Telegram messaging", () => {
       callbackUpdate(JSON.stringify({ command: "menu" }), { updateId: 3 })
     )
     assert.equal(listCalls, 1)
+  })
+})
+
+describe("application routes during menu recovery", () => {
+  const token = "A".repeat(43)
+  const reply = {
+    from: botInfo,
+    message_id: 39,
+    reply_markup: {
+      inline_keyboard: [
+        [
+          {
+            text: "Ответить",
+            callback_data: applicationReplyCallback(applicationId),
+          },
+        ],
+      ],
+    },
+  }
+  const available = { ...noThreads, threads: [thread] }
+  for (const mode of ["legacy", "blocked", "displayed"]) {
+    it(
+      "terminates public routes without DOM login or thread buttons when " +
+        mode,
+      async (t) => {
+        t.mock.method(console, "error", () => undefined)
+        const storage = new CloningSessionStorage<SessionData>()
+        storage.write(
+          key,
+          mode === "legacy"
+            ? Object.assign(sessionInit(20), {
+                conversation: { old: "Установить пароль" },
+              })
+            : { ...sessionInit(24), awaitingPasswordMenuReset: true }
+        )
+        if (mode === "displayed") await recoveryBot(storage).send("stale", 1)
+        const actions: string[] = []
+        const b = recoveryBot(storage, {
+          telegramLinkMiddleware: createTelegramContactLinkMiddleware({
+            confirm: async () => {
+              actions.push("confirm")
+              return { status: "linked" }
+            },
+            cancel: async () => {
+              actions.push("cancel")
+              return { status: "cancelled" }
+            },
+          }),
+          applicationReplyMiddleware: createApplicationMessageReplyMiddleware({
+            listThreads: async () => {
+              actions.push("list")
+              return available
+            },
+            receiveReply: async (input) => {
+              actions.push(input.text!)
+              if (input.text === "error") throw new Error("unavailable")
+              return { accepted: input.text === "ok", applicationId }
+            },
+          }),
+        })
+        await b.send("/start app_" + token, 2)
+        assert.deepEqual(b.texts(), [BOT_TEXTS.TELEGRAM_CONTACT_CONFIRM])
+        let id = 3
+        for (const data of [
+          "appcontact:confirm:" + token,
+          "appcontact:cancel:" + token,
+          "appcontact:invalid",
+          applicationReplyCallback(applicationId),
+          "appmsg:unknown",
+        ]) {
+          const count = b.telegram.byMethod("answerCallbackQuery").length
+          await b.bot.handleUpdate(callbackUpdate(data, { updateId: ++id }))
+          assert.equal(
+            b.telegram.byMethod("answerCallbackQuery").length,
+            count + 1
+          )
+        }
+        for (const text of ["error", "rejected", "ok"])
+          await b.send(text, ++id, { reply_to_message: reply })
+        assert.equal(b.texts().at(-1), BOT_TEXTS.APPLICATION_REPLY_RECEIVED)
+        assert.equal(
+          b.telegram.byMethod("sendMessage").at(-1)?.payload.reply_markup,
+          undefined
+        )
+        await b.send("spoof", ++id, {
+          reply_to_message: { ...reply, from: { ...botInfo, id: 456 } },
+        })
+        await b.send("quote", ++id, {
+          reply_to_message: reply,
+          quote: { text: "old" },
+        })
+        await b.send("/start app_invalid", ++id)
+        assert.deepEqual(actions, [
+          "confirm",
+          "cancel",
+          "error",
+          "rejected",
+          "ok",
+        ])
+        assert.equal(b.auth.length, 0)
+        assert.equal(storage.read(key)?.awaitingPasswordMenuReset, true)
+        assert.equal(
+          storage.read(key)?.passwordResetScreen,
+          mode === "displayed" ? "menu" : undefined
+        )
+        assert.equal(
+          storage.read(key)?.applicationMessaging?.selectedApplicationId,
+          undefined
+        )
+        await b.send("/menu", ++id)
+        assert.equal(b.texts().at(-1), "Основное меню:")
+        await b.send("ok", ++id, { reply_to_message: reply })
+        assert.match(
+          JSON.stringify(
+            b.telegram.byMethod("sendMessage").at(-1)?.payload.reply_markup
+          ),
+          /appmsg:reply/
+        )
+        await b.bot.handleUpdate(
+          callbackUpdate(applicationReplyCallback(applicationId), {
+            updateId: ++id,
+          })
+        )
+        assert.equal(
+          storage.read(key)?.applicationMessaging?.selectedApplicationId,
+          applicationId
+        )
+      }
+    )
+  }
+
+  it("preserves selection priority through upgrades up to and including 15 minutes", async (t) => {
+    t.mock.method(console, "error", () => undefined)
+    for (const mode of [
+      "exact",
+      "expired",
+      "cancel",
+      "retry",
+      "refused",
+      "menu",
+    ]) {
+      const storage = new CloningSessionStorage<SessionData>()
+      let now = 1000
+      const received: string[] = []
+      const applicationReplyMiddleware =
+        createApplicationMessageReplyMiddleware({
+          listThreads: async () => available,
+          now: () => now,
+          receiveReply: async (input) => {
+            received.push(input.text!)
+            if (mode === "retry" && received.length === 1)
+              throw new Error("retry")
+            return { accepted: mode !== "refused", applicationId }
+          },
+        })
+      const first = recoveryBot(storage, {
+        conversationVersion: 23,
+        applicationReplyMiddleware,
+      })
+      await first.send("/menu", 1)
+      await first.bot.handleUpdate(
+        callbackUpdate(applicationReplyCallback(applicationId), { updateId: 2 })
+      )
+      assert.equal(
+        storage.read(key)?.applicationMessaging?.selectedApplicationId,
+        applicationId
+      )
+      const next = recoveryBot(storage, { applicationReplyMiddleware })
+      now += 900000 + Number(mode === "expired")
+      await next.send(
+        mode === "cancel" ? "Отмена" : mode === "menu" ? "/menu" : "Заявки",
+        3
+      )
+      if (mode === "retry") await next.send("повтор", 4)
+      if (mode === "expired")
+        assert.deepEqual(next.texts(), [BOT_TEXTS.APPLICATION_REPLY_EXPIRED])
+      if (mode !== "menu") {
+        assert.equal(next.auth.length, 0)
+        assert.equal(
+          storage.read(key)?.interactionState?.conversationVersion,
+          23
+        )
+        await next.send("/menu", 5)
+      }
+      assert.deepEqual(
+        received,
+        mode === "retry"
+          ? ["Заявки", "повтор"]
+          : ["exact", "refused"].includes(mode)
+          ? ["Заявки"]
+          : []
+      )
+      assert.equal(
+        storage.read(key)?.applicationMessaging?.selectedApplicationId,
+        undefined
+      )
+      assert.deepEqual(next.texts().slice(-2), [
+        BOT_TEXTS.RECOVERY_RELEASE_INTERRUPTED,
+        "Основное меню:",
+      ])
+    }
+  })
+
+  it("restores only displayed availability on auth failure, then accepts newly displayed threads", async () => {
+    for (const fields of ["present", "missing", "no object"]) {
+      const storage = new CloningSessionStorage<SessionData>()
+      storage.write(key, {
+        ...sessionInit(24),
+        awaitingPasswordMenuReset: true,
+      })
+      let now = 5000
+      let calls = 0
+      const applicationReplyMiddleware =
+        createApplicationMessageReplyMiddleware({
+          now: () => now,
+          listThreads: async () => (++calls === 1 ? noThreads : available),
+          receiveReply: async () => assert.fail("not a selected reply"),
+        })
+      const first = recoveryBot(storage, { applicationReplyMiddleware })
+      await first.send("old", 1)
+      const shown = storage.read(key)!
+      if (fields === "no object") delete shown.applicationMessaging
+      else
+        shown.applicationMessaging = {
+          ...(fields === "present" && shown.applicationMessaging),
+          selectedApplicationId: applicationId,
+          selectedAt: now,
+        }
+      storage.write(key, shown)
+      now += 60000
+      const failed = recoveryBot(storage, {
+        applicationReplyMiddleware,
+        authMiddleware: async (ctx) => {
+          await ctx.reply(BOT_TEXTS.UNAVAILABLE)
+        },
+      })
+      await failed.send("/menu", 2)
+      assert.equal(calls, 2)
+      assert.deepEqual(
+        storage.read(key)?.applicationMessaging,
+        fields === "present"
+          ? { hasThreads: false, threadAvailabilityCheckedAt: 5000 }
+          : fields === "missing"
+          ? {}
+          : undefined
+      )
+      const same = recoveryBot(storage, { applicationReplyMiddleware })
+      await same.send("Мои переписки", 3)
+      assert.equal(calls, 2)
+      assert.deepEqual(same.texts(), [])
+      assert.equal(storage.read(key)?.awaitingPasswordMenuReset, true)
+      const next = recoveryBot(storage, {
+        applicationReplyMiddleware,
+        conversationVersion: 25,
+      })
+      await next.send("old", 4)
+      assert.match(
+        JSON.stringify(
+          next.telegram.byMethod("sendMessage").at(-1)?.payload.reply_markup
+        ),
+        /Мои переписки/
+      )
+      await next.send("Мои переписки", 5)
+      assert.equal(next.texts().at(-1), BOT_TEXTS.APPLICATION_THREADS_TITLE)
+      assert.equal(next.auth.length, 1)
+      assert.equal(storage.read(key)?.awaitingPasswordMenuReset, undefined)
+      assert.equal(storage.read(key)?.passwordResetScreen, undefined)
+    }
   })
 })

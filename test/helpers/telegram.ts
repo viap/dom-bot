@@ -51,9 +51,9 @@ export function messageUpdate(
     ...overrides.message,
   }
 
-  if (text.startsWith("/")) {
+  if (text.startsWith("/") && !Object.hasOwn(overrides.message || {}, "entities")) {
     Object.assign(message, {
-      entities: [{ type: "bot_command", offset: 0, length: text.length }],
+      entities: [{ type: "bot_command", offset: 0, length: text.split(/\s/, 1)[0].length }],
     })
   }
 

@@ -1,8 +1,10 @@
+import { createApplicationMessageReplyMiddleware } from "@/common/middlewares/applicationMessageReply"
+import { checkIgnoredUpdates, recoveryBot, key, traceStorage, noThreads, foreignUpdate } from "../helpers/menuRecovery"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { after, before, describe, it } from "node:test"
 import * as MongoStorage from "@grammyjs/storage-mongodb"
-import { createDomBot } from "@/createDomBot"
+import { createDomBot, sessionInit } from "@/createDomBot"
 import { BOT_TEXTS } from "@/common/enums/botTexts"
 import { CONVERSATION_VERSION } from "@/common/consts/conversationVersion"
 import { ROLES } from "@/common/enums/roles"
@@ -627,6 +629,203 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
     assert.equal(Object.hasOwn(stored || {}, "psychologist"), false)
     assert.equal(Object.hasOwn(stored || {}, "menuDeepLink"), false)
     assert.equal(Object.hasOwn(stored || {}, "syncedCommandsKey"), false)
+  })
+
+  it("saves a confirmed clean screen atomically across a failed replacement and restarts", async (t) => {
+    assert.ok(connection)
+    const collection = getSessions(connection)
+    await collection.deleteMany({})
+    const open = () =>
+      new MongoStorage.MongoDBAdapter<SessionData>({ collection })
+    const secret = randomUUID()
+    const logs: unknown[] = []
+    for (const level of ["log", "warn", "error", "info", "debug"] as const)
+      t.mock.method(console, level, (...args: unknown[]) => logs.push(args))
+    const seen: unknown[] = []
+    const applicationReplyMiddleware = createApplicationMessageReplyMiddleware({
+      listThreads: async (input) => {
+        seen.push(input)
+        return noThreads
+      },
+      receiveReply: async (input) => {
+        seen.push(input)
+        return { accepted: true }
+      },
+    })
+    await open().write(
+      key,
+      Object.assign(sessionInit(20), {
+        conversation: { old: "Установить пароль" },
+        applicationMessaging: {
+          selectedApplicationId: "old",
+          selectedAt: Date.now(),
+        },
+        quizAnswers: { preserved: { answer: "yes" } },
+      })
+    )
+    const failed = recoveryBot(open(), { applicationReplyMiddleware }, (c) =>
+      c.method === "sendMessage" || c.method === "deleteMessage"
+        ? new Error("failed")
+        : undefined
+    )
+    await failed.send(secret, 100)
+    const saved = await open().read(key)
+    assert.equal(saved?.awaitingPasswordMenuReset, true)
+    assert.ok(!Object.hasOwn(saved!, "passwordResetScreen"))
+    assert.ok(!Reflect.get(saved!, "conversation"))
+    assert.ok(!saved?.applicationMessaging?.selectedApplicationId)
+    const { adapter, operations } = traceStorage(open())
+    const displayed = recoveryBot(adapter, { applicationReplyMiddleware })
+    await displayed.send("Заявки", 101)
+    assert.deepEqual(displayed.texts(), ["Основное меню:"])
+    assert.equal(operations.filter((op) => op === "write session").length, 1)
+    const shown = await open().read(key)
+    assert.equal(shown?.passwordResetScreen, "menu")
+    assert.equal(shown?.token, "test")
+    assert.ok(shown?.interactionState?.accessKey)
+    assert.ok(Reflect.get(shown!, "conversation"))
+    const choice = recoveryBot(open(), { applicationReplyMiddleware })
+    await choice.send("quoted", 102, {
+      reply_to_message: { message_id: 100, text: secret },
+      quote: { text: secret },
+    })
+    await choice.send("external", 103, {
+      external_reply: { chat: { id: 201 }, message_id: 100 },
+      quote: { text: secret },
+    })
+    assert.deepEqual(await open().read(key), shown)
+    await choice.send("Заявки", 104)
+    assert.deepEqual(choice.texts(), ["Заявки:"])
+    const final = await open().read(key)
+    for (const name of ["passwordResetScreen", "awaitingPasswordMenuReset"])
+      assert.ok(!Object.hasOwn(final!, name))
+    assert.ok(!Object.hasOwn(final!.interactionState!, "pendingRecovery"))
+    assert.deepEqual(final?.quizAnswers, { preserved: { answer: "yes" } })
+    const rows = await collection.find({}).toArray()
+    assert.deepEqual(rows.map((row) => row.key).sort(), [
+      key,
+      "password-input/201/100",
+      "password-input/201/101",
+    ])
+    assert.equal(
+      JSON.stringify([
+        rows,
+        seen,
+        logs,
+        ...[failed, displayed, choice].map((b) => [b.auth, b.telegram.calls]),
+      ]).includes(secret),
+      false
+    )
+  })
+
+  it("distinguishes a failed read from a released read and preserves the next chat update", async (t) => {
+    assert.ok(connection)
+    const collection = getSessions(connection)
+    const open = () =>
+      new MongoStorage.MongoDBAdapter<SessionData>({ collection })
+    const keep = setInterval(() => undefined, 100)
+    t.after(() => clearInterval(keep))
+    t.mock.method(console, "error", () => undefined)
+    t.mock.method(console, "warn", () => undefined)
+    for (const mode of ["reject", "read", "threads", "auth"]) {
+      await collection.deleteMany({})
+      const base = open()
+      const { adapter, operations } = traceStorage(open())
+      const wait = Promise.withResolvers<void>()
+      const started = Promise.withResolvers<void>()
+      async function delay() {
+        started.resolve()
+        await wait.promise
+      }
+      if (mode === "reject" || mode === "read") {
+        const read = adapter.read.bind(adapter)
+        adapter.read = async (k) => {
+          const data = await read(k)
+          if (k === key) {
+            if (mode === "reject") throw new Error("read failed")
+            await delay()
+          }
+          return data
+        }
+      }
+      const slow = recoveryBot(adapter, {
+        updateTimeoutMs: 250,
+        applicationReplyMiddleware: createApplicationMessageReplyMiddleware({
+          listThreads: async () => {
+            if (mode === "threads") await delay()
+            return noThreads
+          },
+        }),
+        authMiddleware: async (ctx, next) => {
+          if (mode === "auth") await delay()
+          ctx.session.user = makeUser()
+          await next()
+        },
+      })
+      if (mode === "reject") {
+        await assert.rejects(
+          slow.bot.handleUpdate(foreignUpdate(1, false, false, true))
+        )
+        assert.equal(await base.read(key), undefined)
+        assert.deepEqual(operations, ["read session"])
+        assert.equal(slow.telegram.calls.length, 0)
+        continue
+      }
+      if (mode === "read")
+        await recoveryBot(open(), { conversationVersion: 23 }).send("/menu", 1)
+      else
+        await base.write(key, {
+          ...sessionInit(24),
+          awaitingPasswordMenuReset: true,
+        })
+      const first =
+        mode === "read"
+          ? slow.bot.handleUpdate(foreignUpdate(2, false, false, true))
+          : slow.send("old", 2)
+      await started.promise
+      const other = messageUpdate("/menu", {
+        updateId: 3,
+        chat: { id: 202, type: "private", first_name: "Other" },
+      })
+      if (mode === "read") {
+        await slow.bot.handleUpdate(other)
+        assert.ok(await base.read("101/202"))
+      }
+      await first
+      const newer = recoveryBot(open())
+      await newer.send("/menu", 4)
+      assert.deepEqual(
+        newer.texts(),
+        mode === "read"
+          ? [BOT_TEXTS.RECOVERY_STUCK, "Основное меню:"]
+          : ["Основное меню:"]
+      )
+      const before = await open().read(key)
+      const count = slow.telegram.calls.length
+      const writes = operations.filter((op) => op === "write session").length
+      wait.resolve()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      assert.equal(slow.telegram.calls.length, count)
+      assert.deepEqual(
+        slow.telegram
+          .byMethod("sendMessage")
+          .filter((c) => c.payload.chat_id === 201),
+        []
+      )
+      assert.equal(
+        operations.filter((op) => op === "write session").length,
+        writes
+      )
+      assert.deepEqual(await open().read(key), before)
+    }
+  })
+
+
+  it("uses one read without saving ignored updates across Mongo adapters", async () => {
+    assert.ok(connection)
+    const collection = getSessions(connection)
+    await collection.deleteMany({})
+    await checkIgnoredUpdates(() => new MongoStorage.MongoDBAdapter<SessionData>({ collection }))
   })
 
   it("recovers incompatible conversation history across Mongo adapter instances", async () => {

@@ -62,6 +62,13 @@ const defaultMenuOptions: MenuBlockOptions = {
   columns: 1,
   withSearch: false,
 }
+function visiblePage(items: MenuBlockItemsProps[], page: number, size: number) {
+  return items.slice(page * size, page * size + size).map((item) => ({
+    text: item.name,
+    key: item.key,
+  }))
+}
+
 function splitRequest(text: string): string[] {
   const chars = Array.from(text)
   const parts: string[] = []
@@ -117,6 +124,17 @@ export default class MenuBlock {
     } as MenuBlockItemsProps
 
     return menu
+  }
+
+  // The root is static: no preloaded submenus, search or navigation row.
+  static firstPageLabels(menu: PartialMenuBlockItemsProps, roles: ROLES[]) {
+    const root = this.getMenuFilteredByRoles(
+      menu,
+      roles.length ? roles : undefined
+    )
+    const size =
+      root.options?.maxItemsOnScreen ?? defaultMenuOptions.maxItemsOnScreen
+    return visiblePage(root.items ?? [], 0, size).map((item) => item.text)
   }
 
   private current: MenuBlockItemsProps
@@ -849,16 +867,11 @@ export default class MenuBlock {
 
     this.updatePaginationParams(availableItems.length)
 
-    const visible = availableItems.slice(
-      this.itemsParams.pageNumber * this.currentOptions.maxItemsOnScreen,
-      this.itemsParams.pageNumber * this.currentOptions.maxItemsOnScreen +
-        this.currentOptions.maxItemsOnScreen
+    this.visibleItems = visiblePage(
+      availableItems,
+      this.itemsParams.pageNumber,
+      this.currentOptions.maxItemsOnScreen
     )
-
-    this.visibleItems = visible.map((item) => ({
-      text: item.name,
-      key: item.key,
-    }))
     const keyboard = new Keyboard(
       this.visibleItems.map(({ text }) => [{ text }])
     ).toFlowed(this.currentOptions.columns)
