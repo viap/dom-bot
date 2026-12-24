@@ -120,7 +120,7 @@ const therapyRequestAdd: BotConversation = {
                   telegramUser.username ||
                   "",
                 descr: formResult.data.descr,
-                user: sessionUser._id,
+                ...(enteredTelegramUser ? {} : { user: sessionUser._id }),
                 psychologist:
                   typeof formResult.data.psychologist === "string"
                     ? formResult.data.psychologist

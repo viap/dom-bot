@@ -381,6 +381,29 @@ describe(
       )
     })
 
+    it("rereads the selected request after ACTIVE_COURSE without retrying", async (t) => {
+      const h = harness(t, (config) =>
+        rejectHttp(config, 409, {
+          statusCode: 409,
+          code: "ACTIVE_COURSE",
+          targetId: requestId,
+        })
+      )
+      await h.openAccept()
+      const writes = h.requests()
+      assert.equal(writes.length, 1)
+      assert.equal(writes[0].data, undefined)
+      const path = "/therapy-requests/" + requestId
+      assert.ok(writes[0].url?.endsWith(path + "/accept"))
+      const after = h.mock.calls.slice(h.mock.calls.indexOf(writes[0]) + 1)
+      assert.ok(after.some((c) => c.method === "get" && c.url?.endsWith(path)))
+      assert.match(
+        h.texts(),
+        /У этого клиента уже открыт курс\. Заявка открыта\./
+      )
+      assert.doesNotMatch(h.texts(), /Заявка принята\./)
+    })
+
     it("shows a completed bodyless result only for true", async (t) => {
       const h = harness(t, () => created)
       await h.openAccept()
@@ -388,7 +411,7 @@ describe(
         h.requests().map((c) => c.data),
         [undefined]
       )
-      assert.match(h.texts(), /Заявка принята/)
+      assert.match(h.texts(), /Заявка принята\./)
     })
 
     it("offers bodyless continuation only while authorized detail still identifies unfinished acceptance", async (t) => {

@@ -558,7 +558,6 @@ describe("conversation characterization", () => {
     assert.deepEqual(createCall.data, {
       name: "Client Name",
       descr: "Client request text",
-      user: "request-user-1",
       psychologist: "psychologist-2",
       clientGender: THERAPY_REQUEST_CLIENT_GENDER.FEMALE,
       requestCategory: THERAPY_REQUEST_CATEGORY.INDIVIDUAL,

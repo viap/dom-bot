@@ -204,52 +204,74 @@ describe("persisted conversation replay", () => {
   // next update replays the whole form. Replay used to refetch psychologists
   // with the stale logged token; a 401 diverged the replay and the plugin
   // waited forever, blocking every later update of that user.
-  it("does not refetch form data when replaying a sent therapy request", async () => {
-    let apiDown = false
-    const mock = withMockedApiClient((config) => {
-      if (apiDown) apiError(config)
-      if (config.method === "get" && config.url?.endsWith("/psychologists")) {
-        return {
-          status: 200,
-          data: [makePsychologist({ _id: "psychologist-2" })],
+  for (const answer of ["@client_login", "Завершить"]) {
+    it("replays the request form once with " + answer, async () => {
+      let apiDown = false
+      const mock = withMockedApiClient((config) => {
+        if (apiDown) apiError(config)
+        if (config.method === "get" && config.url?.endsWith("/psychologists")) {
+          return {
+            status: 200,
+            data: [makePsychologist({ _id: "psychologist-2" })],
+          }
         }
+        return { status: 200, data: { _id: "therapy-request-created" } }
+      })
+      const { telegram, send } = makeBot(
+        makeAuth([ROLES.USER, ROLES.PSYCHOLOGIST, ROLES.EDITOR])
+      )
+
+      try {
+        await send(
+          `/${BOT_COMMANDS.MENU}`,
+          "Оставить заявку",
+          "Client Name",
+          "Client request text",
+          "Женщина",
+          "Индивидуальная терапия",
+          "Psy One"
+        )
+        assert.deepEqual(
+          mock.calls.map((call) => call.method),
+          ["get"]
+        )
+        await send(answer)
+        assert.deepEqual(
+          mock.calls.map((call) => call.method),
+          ["get", "post"]
+        )
+        const payload = mock.calls[1].data as Record<string, unknown>
+        if (answer === "Завершить") {
+          assert.equal(payload.user, "user-1")
+          assert.deepEqual(payload.contacts, [
+            { network: "telegram", id: "101", username: "test_user" },
+          ])
+        } else {
+          assert.ok(!Object.hasOwn(payload, "user"))
+          assert.deepEqual(payload.contacts, [
+            { network: "telegram", username: "client_login" },
+          ])
+        }
+        assert.equal(
+          telegram
+            .byMethod("sendMessage")
+            .some((call) => call.payload.text === "*Ваш запрос отправлен*"),
+          true
+        )
+
+        apiDown = true
+        const callsBeforeReplay = mock.calls.length
+        const sentBeforeReplay = telegram.byMethod("sendMessage").length
+
+        await send("Заявки")
+
+        assert.equal(mock.calls.length, callsBeforeReplay)
+        assert.ok(telegram.byMethod("sendMessage").length > sentBeforeReplay)
+      } finally {
+        mock.restore()
       }
-      return { status: 200, data: { _id: "therapy-request-created" } }
     })
-    const { telegram, send } = makeBot(
-      makeAuth([ROLES.USER, ROLES.PSYCHOLOGIST, ROLES.EDITOR])
-    )
-
-    try {
-      await send(
-        `/${BOT_COMMANDS.MENU}`,
-        "Оставить заявку",
-        "Client Name",
-        "Client request text",
-        "Женщина",
-        "Индивидуальная терапия",
-        "Psy One",
-        "@client_login"
-      )
-      assert.equal(
-        telegram
-          .byMethod("sendMessage")
-          .some((call) => call.payload.text === "*Ваш запрос отправлен*"),
-        true
-      )
-
-      apiDown = true
-      const callsBeforeReplay = mock.calls.length
-      const sentBeforeReplay = telegram.byMethod("sendMessage").length
-
-      await send("Заявки")
-
-      assert.equal(mock.calls.length, callsBeforeReplay)
-      assert.ok(telegram.byMethod("sendMessage").length > sentBeforeReplay)
-    } finally {
-      mock.restore()
-    }
-  })
+  }
 
   it("stores only safe details of a failed load and replays it", async () => {
     const mock = withMockedApiClient((config) => apiError(config))
