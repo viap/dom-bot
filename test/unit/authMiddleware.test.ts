@@ -1,3 +1,6 @@
+import { apiLoginByTelegram } from "@/common/middlewares/apiLoginByTelegram"
+import { callbackUpdate } from "../helpers/telegram"
+import { checkIgnoredUpdates, key, recoveryBot, botInfo } from "../helpers/menuRecovery"
 import assert from "node:assert/strict"
 import { afterEach, beforeEach, describe, it } from "node:test"
 import { createDomBot } from "@/createDomBot"
@@ -657,6 +660,87 @@ describe("current authentication and role alignment", () => {
     }
   })
 
+  it("revalidates a protected keyboard after credentials change but loading the new profile fails", async (t) => {
+    t.mock.method(console, "error", () => undefined)
+    const storage = new CloningSessionStorage<SessionData>()
+    storage.write(key, {
+      awaitingPasswordMenuReset: true,
+      interactionState: { conversationVersion: 24 },
+      hasTermsAgreement: true,
+      quizAnswers: {},
+    })
+    let user = makeUser({ roles: [ROLES.ADMIN] })
+    let fail = true
+    const http = withMockedApiClient((config) => {
+      const path = new URL(config.url!).pathname
+      if (path === "/users/me") return { status: 200, data: user }
+      if (path === "/auth/login/telegram")
+        return {
+          status: 200,
+          data: { auth_token: makeJwt(user._id, user.roles) },
+        }
+      if (path === "/psychologists/me" && !fail)
+        return { status: 200, data: makePsychologist({ user }) }
+      throw makeAxiosError(config)
+    })
+    t.after(http.restore)
+    let entries = 0
+    const authMiddleware: import("grammy").MiddlewareFn<MyContext> = async (
+      ctx,
+      next
+    ) => {
+      entries++
+      return apiLoginByTelegram(ctx, next)
+    }
+    const first = recoveryBot(storage, { authMiddleware })
+    const event = callbackUpdate("old-button", { updateId: 10 })
+    Object.assign(event.callback_query!.message!, {
+      from: botInfo,
+      text: "old text",
+    })
+    await first.bot.handleUpdate(event)
+    assert.match(JSON.stringify(first.telegram.calls), /Заявки/)
+    const oldKey = storage.read(key)?.interactionState?.accessKey
+    user = makeUser({ roles: [ROLES.USER, ROLES.PSYCHOLOGIST] })
+    await first.send("Заявки", 11)
+    assert.equal(first.texts().at(-1), BOT_TEXTS.UNAVAILABLE)
+    const failed = storage.read(key)!
+    assert.deepEqual(failed.user, user)
+    assert.equal(failed.interactionState?.accessKey, oldKey)
+    assert.equal(failed.passwordResetScreen, "menu")
+    assert.equal(failed.awaitingPasswordMenuReset, true)
+    assert.equal(entries, 2)
+    const logins = http.calls.filter((c) =>
+      c.url?.endsWith("/auth/login/telegram")
+    )
+    assert.equal(logins.length, 2)
+    for (const call of logins)
+      assert.deepEqual((call.data as { telegram: unknown }).telegram, {
+        id: "101",
+        first_name: "Test",
+        last_name: "User",
+        username: "test_user",
+      })
+    fail = false
+    const next = recoveryBot(storage, { authMiddleware })
+    await next.send("Заявки", 12)
+    assert.equal(entries, 3)
+    assert.deepEqual(next.texts(), [
+      BOT_TEXTS.RECOVERY_ACCESS_INTERRUPTED,
+      "Основное меню:",
+    ])
+    assert.ok(storage.read("password-input/201/12"))
+    assert.equal(storage.read(key)?.passwordResetScreen, "menu")
+    await next.send("Мои заявки", 13)
+    assert.equal(next.texts().at(-1), "Мои заявки:")
+    assert.equal(storage.read(key)?.awaitingPasswordMenuReset, undefined)
+  })
+
+  it("uses one read without saving ignored updates", async () => {
+    const data = new CloningSessionStorage<SessionData>()
+    await checkIgnoredUpdates(() => data)
+  })
+
   it("does not call dom-api for commands addressed to another bot", async () => {
     const storage = new CloningSessionStorage<SessionData>()
     const mock = withMockedApiClient(() => {
@@ -671,6 +755,7 @@ describe("current authentication and role alignment", () => {
       })
       const telegram = installTelegramApiRecorder(bot)
       await bot.handleUpdate(messageUpdate("/menu@another_bot"))
+      assert.equal(storage.read("101/201"), undefined)
 
       assert.equal(mock.calls.length, 0)
       assert.equal(telegram.calls.length, 0)

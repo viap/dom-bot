@@ -1,3 +1,5 @@
+import { withMockedApiClient } from "../helpers/apiClientMock"
+import { createApplicationMessageReplyMiddleware } from "@/common/middlewares/applicationMessageReply"
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import { Bot, BotConfig, MiddlewareFn } from "grammy"
@@ -58,10 +60,87 @@ function makeBot(
     sessionStorage: storage,
     authMiddleware,
     conversationVersion: version,
+    applicationReplyMiddleware: createApplicationMessageReplyMiddleware({
+      listThreads: async () => ({ enabled: true, threads: [], page: 0, hasMore: false }),
+    }),
   })
 }
 
 describe("interaction recovery with persisted conversations", () => {
+  for (const roles of [
+    [ROLES.ADMIN],
+    [ROLES.ADMIN, ROLES.EDITOR],
+    [ROLES.EDITOR],
+  ]) {
+    it(
+      "restores modern menus across releases without password isolation for " +
+        roles.join("+"),
+      async (t) => {
+        const oldUrl = process.env.API_URL
+        process.env.API_URL = "http://dom-api.test"
+        const api = withMockedApiClient(() => ({
+          status: 200,
+          data: [makeUser({ _id: "another-user", name: "Target" })],
+        }))
+        t.after(() => {
+          api.restore()
+          if (oldUrl === undefined) delete process.env.API_URL
+          else process.env.API_URL = oldUrl
+        })
+        const editor = !roles.includes(ROLES.ADMIN)
+        const auth = currentIdentityAuth(() => roles)
+        for (const versions of [
+          [22, 23, 24, 25],
+          [22, 24, 23],
+        ]) {
+          const storage = new CloningSessionStorage<SessionData>()
+          let bot = makeBot(storage, versions[0], auth)
+          installTelegramApiRecorder(bot)
+          let n = 0
+          const send = (text: string) =>
+            bot.handleUpdate(messageUpdate(text, { updateId: ++n }))
+          for (const version of versions.slice(1)) {
+            await send("/menu")
+            if (editor) await send("Пользователи")
+            const before = storage.read("101/201")!
+            assert.equal(before.passwordInvitation, undefined)
+            assert.ok(
+              JSON.stringify(before).includes(
+                editor ? "Установить пароль" : "select_menu_item"
+              )
+            )
+            const count = api.calls.length
+            bot = makeBot(storage, version, auth)
+            const telegram = installTelegramApiRecorder(bot)
+            await send("Заявки")
+            assert.deepEqual(
+              telegram.byMethod("sendMessage").map((c) => c.payload.text),
+              [BOT_TEXTS.RECOVERY_RELEASE_INTERRUPTED, "Основное меню:"]
+            )
+            assert.equal(storage.read("password-input/201/" + n), undefined)
+            const recovered = storage.read("101/201")!
+            assert.deepEqual(recovered.interactionState, {
+              conversationVersion: version,
+              accessKey: createAccessKey(before.user!),
+            })
+            assert.equal(recovered.awaitingPasswordMenuReset, undefined)
+            assert.equal(recovered.passwordInvitation, undefined)
+            await send("Заявки")
+            const messages = telegram.byMethod("sendMessage")
+            assert.equal(messages.length, 3)
+            assert.match(
+              JSON.stringify(messages[2].payload.reply_markup),
+              /Новые заявки/
+            )
+            assert.equal(telegram.byMethod("deleteMessage").length, 0)
+            assert.equal(api.calls.length, count)
+            assert.equal(storage.read("101/201")!.passwordInvitation, undefined)
+          }
+        }
+      }
+    )
+  }
+
   it("discards incompatible replay across recreated bot instances", async () => {
     const storage = new CloningSessionStorage<SessionData>()
     const auth = currentIdentityAuth(() => [ROLES.USER])

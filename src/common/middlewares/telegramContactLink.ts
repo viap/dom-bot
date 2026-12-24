@@ -24,6 +24,10 @@ export function getTelegramContactStartToken(
   return APPLICATION_LINK_PATTERN.exec(ctx.message?.text?.trim() || "")?.[1]
 }
 
+export function getTelegramContactCallback(ctx: MyContext) {
+  return APPLICATION_LINK_CALLBACK_PATTERN.exec(ctx.callbackQuery?.data || "")
+}
+
 type TelegramContactLinkDependencies = {
   confirm: typeof confirmTelegramContactLink
   cancel: typeof cancelTelegramContactLink
@@ -39,9 +43,7 @@ export function createTelegramContactLinkMiddleware(
   }
   return async (ctx: MyContext, next: NextFunction) => {
     const startToken = getTelegramContactStartToken(ctx)
-    const callbackMatch = APPLICATION_LINK_CALLBACK_PATTERN.exec(
-      ctx.callbackQuery?.data || ""
-    )
+    const callbackMatch = getTelegramContactCallback(ctx)
     if (
       (!startToken && !callbackMatch) ||
       !ctx.from ||

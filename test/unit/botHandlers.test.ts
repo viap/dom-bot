@@ -174,6 +174,15 @@ describe("bot handlers", () => {
     assert.equal(telegram.byMethod("sendMessage").length, 0)
   })
 
+  it("ignores bot authors even with a chat and a storage key", async () => {
+    const { bot, storage, telegram } = await createTestBot()
+    await bot.handleUpdate(messageUpdate("/menu", {
+      from: { id: 102, first_name: "Bot", is_bot: true },
+    }))
+    assert.equal(await storage.read("102/201"), undefined)
+    assert.equal(telegram.calls.length, 0)
+  })
+
   it("ignores unsupported updates without a user or chat session key", async () => {
     const { bot, telegram } = await createTestBot()
 

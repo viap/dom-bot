@@ -177,7 +177,9 @@ async function handleNativeReply(
       result.reason === "text_required"
         ? BOT_TEXTS.APPLICATION_REPLY_TEXT_ONLY
         : BOT_TEXTS.APPLICATION_REPLY_RECEIVED,
-      result.applicationId && result.reason !== "text_required"
+      !ctx.session.awaitingPasswordMenuReset &&
+        result.applicationId &&
+        result.reason !== "text_required"
         ? {
             reply_markup: getApplicationReplySuccessKeyboard(
               result.applicationId
@@ -402,7 +404,7 @@ async function refreshThreadAvailability(
   }
 }
 
-function clearReplySelection(ctx: MyContext) {
+export function clearReplySelection(ctx: MyContext) {
   if (!ctx.session.applicationMessaging) return
   delete ctx.session.applicationMessaging.selectedApplicationId
   delete ctx.session.applicationMessaging.selectedAt

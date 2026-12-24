@@ -265,6 +265,8 @@ const users = await conversation.external(async () =>
 type MyContext = Context & SessionFlavor<SessionData> & ConversationFlavor;
 
 type SessionData = {
+  awaitingPasswordMenuReset?: boolean;
+  passwordResetScreen?: "menu" | "terms";
   token?: string;              // JWT from dom-api
   hasTermsAgreement: boolean;
   user?: UserDto;              // logged-in user profile
@@ -282,6 +284,8 @@ type SessionData = {
 ```
 
 Session key: `${ctx.from.id}/${ctx.chat.id}` — per-user, per-chat. Storage: MongoDB via `@grammyjs/storage-mongodb`.
+
+Use read-only session storage for commands addressed to other bots (including edits and captions) and bot senders. Password input receipts still use the original adapter. During `awaitingPasswordMenuReset`, confirm `passwordResetScreen` only after authenticated menu delivery with one active root conversation and no pending recovery, before replay state is packed. Recheck the stored access key against the user and psychologist, version, consent and history before accepting a displayed choice. Clear both fields with `delete` on exit.
 
 The manual client POST records its operation and attempt IDs under `manual-client-attempt/<session key>` before writing to the API. A mismatch with the conversation's saved attempt means the previous delivery may have executed.
 

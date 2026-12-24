@@ -1,4 +1,12 @@
-import { passwordInvitations } from "@/common/middlewares/passwordInvitation"
+import {
+  cleanMessage,
+  createPasswordMenuReset,
+  markResetDelivery,
+} from "@/common/middlewares/passwordMenuReset"
+import {
+  InaccessiblePasswordCallback,
+  passwordInvitations,
+} from "@/common/middlewares/passwordInvitation"
 import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
 import { autoRetry } from "@grammyjs/auto-retry"
 import { conversations } from "@grammyjs/conversations"
@@ -32,6 +40,7 @@ import {
   UPDATE_WATCHDOG_MS,
   createUpdateWatchdog,
   isReleasedUpdate,
+  throwIfUpdateReleased,
   skipSessionWriteIfReleased,
 } from "@/common/middlewares/updateWatchdog"
 import { getSessionKey } from "@/common/utils/getSessionKey"
@@ -108,75 +117,79 @@ export function createDomBot({
   domBot.use(sequentialize(getSessionKey))
   domBot.use(createUpdateWatchdog(updateTimeoutMs))
 
-  domBot.use(
-    session({
-      getSessionKey,
-      initial: () => sessionInit(conversationVersion),
-      storage: sessionStorage,
-    })
-  )
+  const sessionOptions = {
+    getSessionKey,
+    initial: () => sessionInit(conversationVersion),
+  }
+  const normal = session({ ...sessionOptions, storage: sessionStorage })
+  // grammY writes even an untouched initial session on normal return. Keep
+  // ignored updates read-only without disabling separate input receipts.
+  const readOnly = session({
+    ...sessionOptions,
+    storage: {
+      read: (key) => sessionStorage.read(key),
+      write: () => undefined,
+      delete: () => undefined,
+    } satisfies StorageAdapter<SessionData>,
+  })
+  domBot.use(async (ctx, next) => {
+    if (ctx.from?.is_bot || isCommandAddressedToOtherBot(ctx))
+      return readOnly(ctx, next)
+    try {
+      await normal(ctx, next)
+    } catch (error) {
+      // grammY skips write-back when a middleware throws. Only this signal
+      // is a handled callback. Storage and routing errors still propagate.
+      if (!(error instanceof InaccessiblePasswordCallback)) throw error
+      throwIfUpdateReleased(ctx)
+      await acknowledgeCallback(ctx)
+    }
+  })
   domBot.use(skipSessionWriteIfReleased)
 
   const routes = new Composer<MyContext>()
   const MenuContext = botConfig?.ContextConstructor ?? Context
   const openMainMenu = async (source: MyContext) => {
-    if (!source.message || isReleasedUpdate(source)) return
-    // The menu records its entry update for replay. Give it only a fresh
-    // command and the authenticated session, never the password or its quote.
-    const { message_id, date, chat, from } = source.message
-    const text = "/" + BOT_COMMANDS.MENU
-    const menu = new MenuContext(
-      {
-        update_id: source.update.update_id,
-        message: {
-          message_id,
-          date,
-          chat,
-          from,
-          text,
-          entities: [{ type: "bot_command", offset: 0, length: text.length }],
-        },
-      },
-      source.api,
-      source.me
-    ) as MyContext
-    menu.session = source.session
-    await routes.middleware()(menu, () => Promise.resolve())
+    if (isReleasedUpdate(source)) return
+    const menu = cleanMessage(source, "/" + BOT_COMMANDS.MENU, MenuContext)
+    if (menu) await routes.middleware()(menu, () => Promise.resolve())
   }
 
-  domBot.use(
-    passwordInvitations(
-      sessionStorage,
-      authMiddleware,
-      conversationVersion,
-      openMainMenu
-    )
-  )
-
-  // Authentication and conversation routing apply only to eligible human chat
-  // updates addressed to this bot. Ignored commands must not call dom-api.
-  domBot.use(async (ctx, next) => {
+  const dispatch = new Composer<MyContext>()
+  dispatch.use(async (ctx, next) => {
     if (
-      getSessionKey(ctx) !== undefined &&
+      getSessionKey(ctx) &&
       !ctx.from?.is_bot &&
       !isCommandAddressedToOtherBot(ctx)
     ) {
       await next()
     }
   })
+  dispatch.use(telegramLinkMiddleware, applicationReplyMiddleware)
+  dispatch.use(async (ctx, next) => {
+    throwIfUpdateReleased(ctx)
+    await authMiddleware(ctx, next)
+  }, routes)
 
-  // Public application linking is verified directly from the Telegram update
-  // before bot login so it cannot claim or create a DOM User.
-  domBot.use(telegramLinkMiddleware)
-
-  // Applicant replies to official application messages are handled before
-  // DOM User authentication and can never create or authenticate a DOM User.
-  domBot.use(applicationReplyMiddleware)
-
-  /** API: login */
-  domBot.use(authMiddleware, routes)
+  domBot.use(
+    passwordInvitations(
+      sessionStorage,
+      authMiddleware,
+      conversationVersion,
+      openMainMenu,
+      createPasswordMenuReset(
+        conversationVersion,
+        MenuContext,
+        dispatch.middleware(),
+        telegramLinkMiddleware,
+        applicationReplyMiddleware
+      )
+    ),
+    dispatch
+  )
 
   routes.use(async (ctx, next) => {
+    throwIfUpdateReleased(ctx)
     const key = getSessionKey(ctx)
     if (key && ctx.chat?.type === "private") {
       // Use the bot API outside the conversations v1 per-update interceptor.
@@ -224,6 +237,7 @@ export function createDomBot({
       await ctx.reply(BOT_TEXTS.WELCOME, {
         reply_markup: getAvailableCommandButtons(ctx.session),
       })
+      markResetDelivery(ctx, BOT_COMMANDS.START)
       clearPendingRecovery(ctx)
     } catch (error) {
       console.error(
@@ -280,6 +294,7 @@ export function createDomBot({
   /** COMMAND HANDLERS */
   routes.command(BOT_COMMANDS.TERMS_AGREEMENT, async (ctx) => {
     await ctx.conversation.reenter(CONVERSATION_NAMES.TERMS_AGREEMENT)
+    markResetDelivery(ctx, BOT_COMMANDS.TERMS_AGREEMENT)
   })
 
   /** COMMAND HANDLERS */
@@ -287,11 +302,13 @@ export function createDomBot({
     await ctx.conversation.enter(CONVERSATION_NAMES.REQUISITES, {
       overwrite: true,
     })
+    markResetDelivery(ctx, BOT_COMMANDS.REQUISITES)
   })
 
   routes.command(BOT_COMMANDS.MENU, async (ctx) => {
     delete ctx.session.menuDeepLink
     await ctx.conversation.enter(CONVERSATION_NAMES.SELECT_MENU_ITEM)
+    markResetDelivery(ctx, BOT_COMMANDS.MENU)
   })
 
   routes.command(BOT_COMMANDS.MANUAL, async (ctx) => {
@@ -305,6 +322,7 @@ export function createDomBot({
       getManualInstructionText(ctx.session.user?.roles) ||
         MANUAL_COMMAND_UNAVAILABLE_TEXT
     )
+    markResetDelivery(ctx, BOT_COMMANDS.MANUAL)
   })
 
   /** MESSAGE HANDLERS */

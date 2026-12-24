@@ -72,6 +72,7 @@ export type PasswordInvitation = {
 
 export type SessionData = {
   awaitingPasswordMenuReset?: boolean
+  passwordResetScreen?: "menu" | "terms"
   passwordInvitation?: PasswordInvitation
   manualClientForm?: ManualClientForm
   // Write-ahead marker stored separately from the per-chat conversation.

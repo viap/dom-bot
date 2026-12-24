@@ -7,7 +7,39 @@ import { ReplyMarkup } from "@/common/utils/replyMarkup"
 import { FORM_BUTTON_ACTIONS } from "@/components/Form/enums/formButtonActions"
 import { FORM_INPUT_TYPES } from "@/components/Form/enums/formInputTypes"
 import { FormBlock } from "@/components/Form/formBlock"
+import { clearPasswordReset } from "@/common/middlewares/passwordMenuReset"
+import { throwIfUpdateReleased } from "@/common/middlewares/updateWatchdog"
+import { isCommandAddressedToOtherBot } from "@/common/utils/getFilterByCommand"
+import { acknowledgeCallback } from "@/common/utils/callbackRouting"
 import { getSessionKey } from "@/common/utils/getSessionKey"
+
+const FIRST_SEPARATE_INVITATION_VERSION = 22
+
+// Only after reading the session do we know that this callback must be
+// acknowledged without a session write. Hand it back across session().
+export class InaccessiblePasswordCallback extends Error {}
+
+function mayAwaitLegacyPassword(
+  session: SessionData & { conversation?: unknown },
+  version: number
+): boolean {
+  const saved = session.interactionState?.conversationVersion
+  if (
+    !session.conversation ||
+    saved === version ||
+    (saved !== undefined &&
+      Number.isSafeInteger(saved) &&
+      saved >= FIRST_SEPARATE_INVITATION_VERSION)
+  )
+    return false
+
+  const history = JSON.stringify(session.conversation)
+  return (
+    history.includes("Установить пароль") ||
+    (!!session.user?.roles.includes(ROLES.ADMIN) &&
+      history.includes("select_menu_item"))
+  )
+}
 
 const v20PasswordPrompt = "1/1 | Введите ПАРОЛЬ"
 const legacyPrompt = "Выдача временного пароля DOM #"
@@ -52,17 +84,28 @@ export function passwordInvitations(
   storage: StorageAdapter<SessionData>,
   auth: MiddlewareFn<MyContext>,
   version: number,
-  openMainMenu: (ctx: MyContext) => Promise<void>
+  openMainMenu: (ctx: MyContext) => Promise<void>,
+  resetMenu: (
+    ctx: MyContext,
+    discard: (id: number) => Promise<void>
+  ) => Promise<void>
 ): MiddlewareFn<MyContext> {
   const authenticate = new Composer(auth).middleware()
   return async (ctx, next) => {
+    throwIfUpdateReleased(ctx)
     const key = getSessionKey(ctx)
-    if (!key || !ctx.chat || !ctx.from) return next()
+    if (!key || !ctx.chat || !ctx.from || ctx.from.is_bot) {
+      if (ctx.callbackQuery?.id) await acknowledgeCallback(ctx)
+      return
+    }
     const session = ctx.session as SessionData & { conversation?: unknown }
     const msg = ctx.message ?? ctx.editedMessage
     const reply = msg?.reply_to_message
-    const ownPrompt =
+    const ownReply =
       reply?.from?.id === ctx.me.id &&
+      (!reply.chat || reply.chat.id === ctx.chat.id)
+    const ownPrompt =
+      ownReply &&
       (reply.text === passwordPrompt ||
         reply.text?.startsWith(loginPrompt) ||
         reply.text?.startsWith(legacyPrompt))
@@ -91,52 +134,56 @@ export function passwordInvitations(
       ))
     )
       return
-    const oldReplay =
-      session.interactionState?.conversationVersion !== version &&
-      session.conversation
-    // The old menu can be waiting inside a nested password form. A text input
-    // in this state is ambiguous until the user explicitly starts again.
-    const possiblyWaiting =
-      oldReplay &&
-      (JSON.stringify(session.conversation).includes("Установить пароль") ||
-        (session.user?.roles.includes(ROLES.ADMIN) &&
-          JSON.stringify(session.conversation).includes("select_menu_item")))
-    if (possiblyWaiting) {
-      delete session.conversation
-      session.interactionState = { conversationVersion: version }
-      session.awaitingPasswordMenuReset = true
+    throwIfUpdateReleased(ctx)
+    const possiblyWaiting = mayAwaitLegacyPassword(session, version)
+    const legacyReply =
+      ownReply &&
+      (reply.text === v20PasswordPrompt ||
+        reply.text?.startsWith(v20PasswordPrompt + " для "))
+
+    const atRisk =
+      legacyReply ||
+      ownPrompt ||
+      item ||
+      session.awaitingPasswordMenuReset ||
+      possiblyWaiting
+    if (atRisk) {
+      if (ctx.callbackQuery && !ctx.callbackQuery.message?.date)
+        throw new InaccessiblePasswordCallback()
+      // Clean and replayed contexts share this update's Api. A call already
+      // in flight may finish, but do not start another after queue release.
+      ctx.api.config.use((prev, method, payload, signal) => {
+        throwIfUpdateReleased(ctx)
+        return prev(method, payload, signal)
+      })
     }
+
     async function discardInput(messageId: number) {
+      throwIfUpdateReleased(ctx)
       await storage.write(receipt(messageId), {
         hasTermsAgreement: false,
         quizAnswers: {},
       })
+      throwIfUpdateReleased(ctx)
       await ctx.api.deleteMessage(chatId, messageId).catch(() => undefined)
+      throwIfUpdateReleased(ctx)
     }
 
-    // Telegram returns rendered text, even though v20 sent MarkdownV2.
-    // These replies can arrive after the old conversation has been cleared.
+    if (isCommandAddressedToOtherBot(ctx)) {
+      if (msg && atRisk) await discardInput(msg.message_id)
+      return
+    }
+    // An answer to an older prompt cannot cancel or supply a login to a newer invitation.
     if (
       msg &&
-      reply?.from?.id === ctx.me.id &&
-      (reply.text === v20PasswordPrompt ||
-        reply.text?.startsWith(v20PasswordPrompt + " для "))
+      (legacyReply ||
+        (ownPrompt &&
+          (!item ||
+            (item.messageId !== undefined &&
+              item.messageId !== reply.message_id))))
     ) {
       await discardInput(msg.message_id)
       return
-    }
-    // These callbacks stop here, before the regular callback router.
-    if (ctx.callbackQuery && (item || session.awaitingPasswordMenuReset)) {
-      await ctx.answerCallbackQuery().catch(() => undefined)
-    }
-    if (session.awaitingPasswordMenuReset) {
-      if (/^\/(menu|start)(?:@\w+)?$/i.test(ctx.message?.text ?? "")) {
-        delete session.awaitingPasswordMenuReset
-      } else {
-        if (msg) await discardInput(msg.message_id)
-        await ctx.reply(closed, menuKeyboard)
-        return
-      }
     }
 
     const sendPrompt = async (invitation: PasswordInvitation) => {
@@ -144,7 +191,9 @@ export function passwordInvitations(
       // was lost, a marked reply is consumed and cannot authorize a write.
       delete invitation.messageId
       session.passwordInvitation = invitation
+      throwIfUpdateReleased(ctx)
       await storage.write(key, session)
+      throwIfUpdateReleased(ctx)
       const keyboard = passwordForm(invitation).inputKeyboard
       if (invitation.stage === "password") {
         // Telegram accepts only one reply_markup per message. Install the
@@ -160,16 +209,28 @@ export function passwordInvitations(
       invitation.messageId = sent.message_id
     }
 
-    if (!item && !ownPrompt) {
-      await next()
+    if (!item) {
+      if (possiblyWaiting && !session.awaitingPasswordMenuReset) {
+        delete session.conversation
+        delete session.menuDeepLink
+        delete session.passwordResetScreen
+        const pendingRecovery = session.interactionState?.pendingRecovery
+        session.interactionState = {
+          conversationVersion: version,
+          ...(pendingRecovery && { pendingRecovery }),
+        }
+        session.awaitingPasswordMenuReset = true
+      }
+      if (session.awaitingPasswordMenuReset) await resetMenu(ctx, discardInput)
+      else await next()
       if (session.passwordInvitation)
         await sendPrompt(session.passwordInvitation)
       return
     }
+    if (ctx.callbackQuery) await acknowledgeCallback(ctx)
     if (msg) await discardInput(msg.message_id)
     delete session.passwordInvitation
     if (
-      !item ||
       !ctx.message?.text ||
       ctx.from.is_bot ||
       ctx.chat.type !== "private" ||
@@ -190,6 +251,7 @@ export function passwordInvitations(
     }
     const input = ctx.message.text
     await authenticate(ctx, async () => {
+      throwIfUpdateReleased(ctx)
       if (
         Date.now() >= item.expires ||
         ctx.session.user?._id !== item.actor ||
@@ -250,6 +312,7 @@ export function passwordInvitations(
         .reply("Временный пароль назначен. Логин: " + result.login)
         .catch(() => undefined)
       try {
+        clearPasswordReset(session)
         await openMainMenu(ctx)
       } catch {
         await ctx.reply("Не удалось открыть основное меню.", menuKeyboard)
