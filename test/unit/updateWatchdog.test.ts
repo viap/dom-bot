@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { getEventListeners } from "node:events"
 import { describe, it } from "node:test"
 import { sequentialize } from "@grammyjs/runner"
 import {
@@ -11,6 +12,7 @@ import {
 import { getSessionKey } from "@/createDomBot"
 import {
   createUpdateWatchdog,
+  getUpdateAbortSignal,
   skipSessionWriteIfReleased,
 } from "@/common/middlewares/updateWatchdog"
 import { messageUpdate } from "../helpers/telegram"
@@ -41,6 +43,33 @@ async function withEventLoop<T>(run: () => Promise<T>): Promise<T> {
 }
 
 describe("update watchdog", () => {
+  it("isolates 27 retained request listeners and aborts every derived signal on timeout", async (t) => {
+    t.mock.method(console, "error", () => undefined)
+    const ctx = makeCtx("history", 27)
+    assert.equal(getUpdateAbortSignal(ctx), undefined)
+    const signals: AbortSignal[] = []
+    let aborted = 0
+    await withEventLoop(() =>
+      createUpdateWatchdog(20)(ctx, async () => {
+        for (let i = 0; i < 27; i++) {
+          const signal = getUpdateAbortSignal(ctx) as AbortSignal
+          signals.push(signal)
+          // Model grammY retaining its abort listener after a successful call.
+          signal.addEventListener("abort", () => aborted++)
+        }
+        assert.equal(new Set(signals).size, 27)
+        for (const signal of signals) {
+          assert.equal(signal.aborted, false)
+          assert.equal(getEventListeners(signal, "abort").length, 1)
+        }
+        await new Promise(() => {})
+      })
+    )
+    assert.equal(aborted, 27)
+    assert.ok(signals.every((signal) => signal.aborted))
+    assert.equal(getUpdateAbortSignal(ctx)?.aborted, true)
+  })
+
   it("releases a user's queue when an update never settles", async () => {
     const handled: Array<string> = []
     const composer = new Composer<TestContext>()

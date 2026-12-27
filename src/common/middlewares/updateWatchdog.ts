@@ -6,7 +6,7 @@ export const UPDATE_WATCHDOG_MS = 5 * 60 * 1000
 
 // grammY creates one Api per update. Replayed conversation contexts share
 // that Api even when a nested dialog leaves the menu with an older Context.
-const releasedUpdates = new WeakSet<Context["api"]>()
+const updateControllers = new WeakMap<Context["api"], AbortController>()
 // ponytail: in-memory and per process, lost on restart (a stuck log then hangs
 // once more and gets released again). Known limits: an update that never
 // settles keeps its context in memory until restart, and a hang inside the
@@ -20,7 +20,17 @@ class ReleasedUpdateError extends Error {
 }
 
 export function isReleasedUpdate(ctx: Context): boolean {
-  return releasedUpdates.has(ctx.api)
+  return updateControllers.get(ctx.api)?.signal.aborted === true
+}
+
+export function getUpdateAbortSignal(ctx: Context) {
+  const signal = updateControllers.get(ctx.api)?.signal
+  // grammY retains a listener after each successful request. Give each call
+  // its own signal while preserving cancellation by the update watchdog.
+  // grammY v1 uses an older AbortSignal type; Node implements its runtime API.
+  return (signal ? AbortSignal.any([signal]) : undefined) as
+    | Parameters<Context["reply"]>[2]
+    | undefined
 }
 
 export function throwIfUpdateReleased(ctx: Context): void {
@@ -36,6 +46,8 @@ export function throwIfUpdateReleased(ctx: Context): void {
 // stuck conversation (see consumeReleasedSessionKey).
 export function createUpdateWatchdog(timeoutMs = UPDATE_WATCHDOG_MS) {
   return async (ctx: Context, next: NextFunction): Promise<void> => {
+    const controller = new AbortController()
+    updateControllers.set(ctx.api, controller)
     const task = next()
     let timer: NodeJS.Timeout | undefined
     const timedOut = new Promise<"timeout">((resolve) => {
@@ -46,7 +58,7 @@ export function createUpdateWatchdog(timeoutMs = UPDATE_WATCHDOG_MS) {
     try {
       if ((await Promise.race([task, timedOut])) !== "timeout") return
 
-      releasedUpdates.add(ctx.api)
+      controller.abort()
       const key = getSessionKey(ctx)
       if (key) releasedSessionKeys.add(key)
 

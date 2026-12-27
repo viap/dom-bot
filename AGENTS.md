@@ -261,6 +261,9 @@ const users = await conversation.external(async () =>
 
 ## Session & State
 
+- Application replies confirm success only for `accepted: true` plus `stored: true`; transport/incomplete outcomes use the unknown-result hint, and thread reads have a separate error. Invoke each Telegram display once in the handler; retain only the existing bounded autoRetry for short 429 `retry_after` (no network/5xx retries). Pass `getUpdateAbortSignal(ctx)` to application displays and callback acknowledgements so watchdog release cancels waiting retries; transport checks the signal before and after each attempt. A display failure stops the action without a second hint or another API write; queued outbound delivery keeps its existing policy.
+- Before switching application reply selection A → B, delete both selection fields and await `ctx.persistApplicationReplyReset()` through the current session adapter/key before reading B. Activate B only after successful history/prompt display; check watchdog release around every awaited boundary. Tests inject Telegram transport below retry through `createDomBot({ telegramTransport })` and retain the normal middleware/session chain.
+
 ```typescript
 type MyContext = Context & SessionFlavor<SessionData> & ConversationFlavor;
 

@@ -1208,6 +1208,43 @@ describe(
       assert.doesNotMatch(h.messages(), /Тестовая заявка|Открыть WhatsApp/)
     })
 
+    it("TH-01: a retained accepted handoff keeps the psychologist's client and sessions readable", async t => {
+      const handoffSelection = { owner: ownerId.toLowerCase(), revision: 3 }
+      const accepted = { ...request(requestId, "accepted"), handoffSelection }
+      const session = makeTherapySession({
+        _id: "7".repeat(24), client: user, psychologist: profile,
+        clientEntryId: entryId, descr: "Сохранённая синтетическая встреча",
+        dateTime: Date.parse(instant),
+      })
+      // The API contract after application trash retains these therapy DTOs.
+      const client = { ...card(entryId), therapyRequestId: requestId, personSessionCount: 1,
+        therapyRequest: { _id: requestId, createdAt: instant },
+        sessions: [{ _id: session._id, dateTime: session.dateTime }] }
+      const h = harness(t, (config, path) => {
+        if (path === "/therapy-requests/psychologist/me") return ok([accepted])
+        if (path === "/therapy-requests/linked/" + requestId) {
+          assert.deepEqual(config.params, handoffSelection)
+          return ok(accepted)
+        }
+        if (path === clientsPath) return ok([client])
+        if (path === clientsPath + "/" + entryId) return ok(client)
+        if (path === pairSessionsPath) return ok(client.sessions)
+        if (path === "/therapy-sessions/" + session._id) return ok(session)
+        assert.fail("Unexpected request: " + path)
+      })
+      await h.send("/menu", "Мои заявки", "Принятые заявки")
+      await h.click("row0")
+      assert.match(h.screen().text, /Заявка принята: да/)
+      assert.ok(h.screen().items.every(({ text }) => !text.startsWith("Принять")))
+      await h.send("/menu", "Мои клиенты", "Список клиентов")
+      await h.click("row0")
+      assert.match(h.screen().text, /Сессии с клиентом: 1/)
+      await h.click("action0")
+      await h.click("row0")
+      assert.match(h.messages(), /Сохранённая синтетическая встреча/)
+      assert.deepEqual(h.writes(), [])
+    })
+
     for (const [phoneFirst, whatsappAvailable] of [
       [true, true],
       [false, true],
