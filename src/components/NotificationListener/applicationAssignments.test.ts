@@ -183,6 +183,42 @@ test("a stale private session does not claim the item displayed by due-list", as
   assert.equal(state.claims, 0)
 })
 
+test("MSG-01/05: a denied current claim cannot send even when due contained an old candidate", async () => {
+  let sends = 0
+  const { dependencies } = scenario(async () => {
+    sends++
+    return { message_id: 42 } as Awaited<ReturnType<typeof dependencies.send>>
+  })
+  const emit = dependencies.emit
+  let claims = 0
+  dependencies.emit = <T>(event: string, input: unknown) => {
+    if (event.endsWith("/claim")) { claims++; return Promise.resolve(false as T) }
+    return emit<T>(event, input)
+  }
+  await new ApplicationAssignmentPoll(dependencies).run([session], () => true)
+  assert.equal(claims, 1)
+  assert.equal(sends, 0)
+})
+
+test("MSG-01/05: disabling new assignments still flushes a lost report after restart", async () => {
+  let sends = 0
+  const { dependencies, state, buffered, sentReports } = scenario(async () => {
+    sends++
+    return { message_id: 42 } as Awaited<ReturnType<typeof dependencies.send>>
+  })
+  state.resultAck = false
+  await new ApplicationAssignmentPoll(dependencies).run([session], () => true)
+  assert.equal(buffered.size, 1)
+  state.available = false
+  state.claimable = false
+  state.resultAck = true
+  await new ApplicationAssignmentPoll(dependencies).run([], () => true)
+  assert.equal(sends, 1)
+  assert.equal(state.claims, 1)
+  assert.equal(buffered.size, 0)
+  assert.deepEqual(sentReports[0], sentReports[1])
+})
+
 for (const [code, outcome, parameters] of [
   [429, "retryable", { retry_after: 17 }],
   [403, "failed", undefined],

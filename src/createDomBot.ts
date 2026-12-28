@@ -21,6 +21,7 @@ import {
   MiddlewareFn,
   session,
   StorageAdapter,
+  Transformer,
 } from "grammy"
 import { BOT_COMMANDS } from "@/common/enums/botCommands"
 import { BOT_ERRORS } from "@/common/enums/botErrors"
@@ -84,6 +85,7 @@ export type CreateDomBotOptions = {
   applicationReplyMiddleware?: MiddlewareFn<MyContext>
   conversationVersion?: number
   updateTimeoutMs?: number
+  telegramTransport?: Transformer
 }
 
 export { getSessionKey }
@@ -108,9 +110,28 @@ export function createDomBot({
   applicationReplyMiddleware = applicationMessageReply,
   conversationVersion = CONVERSATION_VERSION,
   updateTimeoutMs = UPDATE_WATCHDOG_MS,
+  telegramTransport,
 }: CreateDomBotOptions): Bot<MyContext> {
   const domBot = new Bot<MyContext>(token, botConfig)
-  domBot.api.config.use(autoRetry(AUTO_RETRY_OPTIONS))
+  // A test transport sits below every production transformer, including retry.
+  if (telegramTransport) domBot.api.config.use(telegramTransport)
+  const retry = autoRetry(AUTO_RETRY_OPTIONS)
+  domBot.api.config.use((prev, method, payload, signal) =>
+    retry(
+      async (method, payload, signal) => {
+        // The watchdog may release an application update during retry_after
+        // or while transport is in flight. Never start a later attempt.
+        if (signal?.aborted) throw new Error("Telegram request aborted")
+        const result = await prev(method, payload, signal)
+        if (!result.ok && signal?.aborted)
+          throw new Error("Telegram request aborted")
+        return result
+      },
+      method,
+      payload,
+      signal
+    )
+  )
 
   DatePicker.setBotInstance(domBot)
 
@@ -146,6 +167,18 @@ export function createDomBot({
     }
   })
   domBot.use(skipSessionWriteIfReleased)
+  domBot.use(async (ctx, next) => {
+    // Also available to injected application middleware and password-reset
+    // routing. Use the same adapter/key as the normal final session write.
+    ctx.persistApplicationReplyReset = async () => {
+      throwIfUpdateReleased(ctx)
+      const key = getSessionKey(ctx)
+      if (!key) throw new Error("Application reply session key unavailable")
+      await sessionStorage.write(key, ctx.session)
+      throwIfUpdateReleased(ctx)
+    }
+    await next()
+  })
 
   const routes = new Composer<MyContext>()
   const MenuContext = botConfig?.ContextConstructor ?? Context

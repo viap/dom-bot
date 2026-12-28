@@ -1,4 +1,6 @@
 import { createApplicationMessageReplyMiddleware } from "@/common/middlewares/applicationMessageReply"
+import { checkApplicationThreadSwitch, checkInterruptedThreadPrompt } from "../helpers/applicationInboxHarness"
+import { checkApplicationInboxCli } from "../helpers/applicationInboxCli"
 import { checkIgnoredUpdates, recoveryBot, key, traceStorage, noThreads, foreignUpdate } from "../helpers/menuRecovery"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
@@ -73,6 +75,26 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
 
     await adapter.delete("101/201")
     assert.equal(await adapter.read("101/201"), undefined)
+  })
+
+  it("MSG-10: switches through Mongo faults and recreated Bot/adapter middleware", async (t) => {
+    assert.ok(connection)
+    t.mock.method(console, "error", () => undefined)
+    const collection = getSessions(connection)
+    await checkApplicationThreadSwitch(() => new MongoStorage.MongoDBAdapter<SessionData>({ collection }))
+  })
+
+  it("MSG-10: Mongo survives interruption after B's prompt before its final session write", async t => {
+    assert.ok(connection)
+    t.mock.method(console, "error", () => undefined)
+    t.mock.method(console, "warn", () => undefined)
+    const collection = getSessions(connection)
+    await checkInterruptedThreadPrompt(() => new MongoStorage.MongoDBAdapter<SessionData>({ collection }))
+  })
+
+  it("executes the joint-check CLI with Mongo sessions and a synthetic local HTTP upstream", async () => {
+    assert.ok(connection)
+    await checkApplicationInboxCli(new MongoStorage.MongoDBAdapter<SessionData>({ collection: getSessions(connection) }))
   })
 
   it("recovers a confirmed assignment receipt across Mongo report-store instances", async () => {
@@ -649,7 +671,7 @@ describe("Mongo session storage integration", { skip: !mongoConfig }, () => {
       },
       receiveReply: async (input) => {
         seen.push(input)
-        return { accepted: true }
+        return { accepted: true, stored: true }
       },
     })
     await open().write(

@@ -5,6 +5,7 @@ import { Context, SessionFlavor } from "grammy"
 export type MyContext = Context &
   SessionFlavor<SessionData> &
   ConversationFlavor & {
+    persistApplicationReplyReset?: () => Promise<void>
     manualClientAttempt?: (
       operationId: string,
       attemptId?: string

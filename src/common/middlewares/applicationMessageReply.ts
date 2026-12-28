@@ -17,7 +17,10 @@ import {
   parseApplicationMessageAction,
 } from "@/common/utils/applicationMessaging"
 import { parseCallbackData } from "@/common/utils/callbackRouting"
-import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
+import {
+  getUpdateAbortSignal,
+  isReleasedUpdate,
+} from "@/common/middlewares/updateWatchdog"
 import { getLeadingCommand } from "@/common/utils/getFilterByCommand"
 import { InlineKeyboard, NextFunction } from "grammy"
 
@@ -83,6 +86,7 @@ export function createApplicationMessageReplyMiddleware(
 ) {
   const deps = { ...defaultDependencies, ...dependencies }
   return async (ctx: MyContext, next: NextFunction) => {
+    if (isReleasedUpdate(ctx)) return
     if (ctx.chat?.type !== "private" || !ctx.from || ctx.from.is_bot) {
       return next()
     }
@@ -97,7 +101,10 @@ export function createApplicationMessageReplyMiddleware(
 
     const action = parseApplicationMessageAction(ctx.callbackQuery?.data)
     if (action) {
-      await ctx.answerCallbackQuery().catch(() => undefined)
+      await ctx
+        .answerCallbackQuery({}, getUpdateAbortSignal(ctx))
+        .catch(() => undefined)
+      if (isReleasedUpdate(ctx)) return
       switch (action.type) {
         case "reply":
           await selectApplicationThread(ctx, action.applicationId, deps)
@@ -111,13 +118,15 @@ export function createApplicationMessageReplyMiddleware(
           return
         case "cancel":
           clearReplySelection(ctx)
-          await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_CANCELLED)
+          await replyOnce(ctx, BOT_TEXTS.APPLICATION_REPLY_CANCELLED)
           return
       }
     }
 
     if (ctx.callbackQuery?.data?.startsWith("appmsg:")) {
-      await ctx.answerCallbackQuery().catch(() => undefined)
+      await ctx
+        .answerCallbackQuery({}, getUpdateAbortSignal(ctx))
+        .catch(() => undefined)
       return
     }
 
@@ -131,9 +140,14 @@ export function createApplicationMessageReplyMiddleware(
         !availability?.threadAvailabilityCheckedAt ||
         deps.now() - availability.threadAvailabilityCheckedAt >=
           THREAD_AVAILABILITY_TTL_MS
-      if (opensMenu && availability?.hasThreads !== true && availabilityIsStale) {
+      if (
+        opensMenu &&
+        availability?.hasThreads !== true &&
+        availabilityIsStale
+      ) {
         await refreshThreadAvailability(ctx, deps)
       }
+      if (isReleasedUpdate(ctx)) return
       return next()
     }
 
@@ -164,37 +178,74 @@ async function handleNativeReply(
   deps: ApplicationMessagingDependencies
 ): Promise<boolean> {
   if ((payload.text?.length || 0) > APPLICATION_MESSAGE_MAX_LENGTH) {
-    await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_TOO_LONG)
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_REPLY_TOO_LONG)
     return true
   }
+  const result = await receiveReplyOnce(ctx, payload, deps)
+  if (isReleasedUpdate(ctx)) return true
+  if (result?.accepted === false) return false
+  await showReplyResult(ctx, result, result?.applicationId, false)
+  return true
+}
+
+type ReplyResult = Awaited<ReturnType<typeof receiveApplicationMessageReply>>
+
+async function receiveReplyOnce(
+  ctx: MyContext,
+  payload: Parameters<typeof receiveApplicationMessageReply>[0],
+  deps: ApplicationMessagingDependencies
+): Promise<ReplyResult | undefined> {
+  if (isReleasedUpdate(ctx)) return
   try {
-    const result = await deps.receiveReply(payload)
-    if (!result.accepted) {
-      return false
-    }
+    return await deps.receiveReply(payload)
+  } catch {
+    // Even a server/DB error may follow a successful insert. Only a complete
+    // response can establish the result; never log input or transport bodies.
+    console.error("[applicationMessageReply] reply_outcome_unknown")
+    return undefined
+  }
+}
+
+async function showReplyResult(
+  ctx: MyContext,
+  result: ReplyResult | undefined,
+  applicationId: string | undefined,
+  selected: boolean
+) {
+  if (isReleasedUpdate(ctx)) return
+  if (result?.accepted === false) {
     clearReplySelection(ctx)
-    await ctx.reply(
-      result.reason === "text_required"
-        ? BOT_TEXTS.APPLICATION_REPLY_TEXT_ONLY
-        : BOT_TEXTS.APPLICATION_REPLY_RECEIVED,
-      !ctx.session.awaitingPasswordMenuReset &&
-        result.applicationId &&
-        result.reason !== "text_required"
-        ? {
-            reply_markup: getApplicationReplySuccessKeyboard(
-              result.applicationId
-            ),
-          }
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_THREAD_UNAVAILABLE)
+  } else if (result?.accepted === true && result.stored === true) {
+    clearReplySelection(ctx)
+    ctx.session.applicationMessaging = {
+      ...ctx.session.applicationMessaging,
+      hasThreads: true,
+    }
+    await replyOnce(
+      ctx,
+      BOT_TEXTS.APPLICATION_REPLY_RECEIVED,
+      applicationId
+        ? { reply_markup: getApplicationReplySuccessKeyboard(applicationId) }
         : undefined
     )
-    return true
-  } catch (error) {
-    console.error(
-      "[applicationMessageReply] failed:",
-      getSafeErrorDetails(error)
+  } else if (result?.accepted === true && result.reason === "text_required") {
+    await replyOnce(
+      ctx,
+      BOT_TEXTS.APPLICATION_REPLY_TEXT_ONLY,
+      selected
+        ? { reply_markup: getApplicationReplyPromptKeyboard() }
+        : undefined
     )
-    await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_FAILED)
-    return true
+  } else {
+    // Keep the original selection and its expiry. Viewing history is a
+    // separate read and must never resubmit this message.
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_REPLY_UNKNOWN, {
+      reply_markup: new InlineKeyboard().text(
+        APPLICATION_THREADS_BUTTON_TEXT,
+        applicationThreadsCallback()
+      ),
+    })
   }
 }
 
@@ -203,39 +254,62 @@ async function selectApplicationThread(
   applicationId: string,
   deps: ApplicationMessagingDependencies
 ) {
+  if (isReleasedUpdate(ctx)) return
+  const selected = ctx.session.applicationMessaging?.selectedApplicationId
+  if (selected && selected !== applicationId) {
+    clearReplySelection(ctx)
+    try {
+      if (!ctx.persistApplicationReplyReset)
+        throw new Error("Missing session persistence")
+      await ctx.persistApplicationReplyReset()
+    } catch {
+      console.error("[applicationMessageReply] selection_reset_unconfirmed")
+      await replyOnce(ctx, BOT_TEXTS.APPLICATION_THREAD_SWITCH_UNKNOWN)
+      return
+    }
+  }
+  if (isReleasedUpdate(ctx)) return
+  let response: Awaited<ReturnType<typeof listApplicationMessageThreads>>
   try {
-    const response = await deps.listThreads({
+    response = await deps.listThreads({
       ...getTelegramIdentity(ctx),
       applicationId,
       page: 0,
     })
-    const thread = response.threads.find(
-      (candidate) => candidate.applicationId === applicationId
-    )
-    if (!response.enabled || !thread) {
-      clearReplySelection(ctx)
-      await ctx.reply(BOT_TEXTS.APPLICATION_THREAD_UNAVAILABLE)
-      return
-    }
+  } catch {
+    console.error("[applicationMessageReply] thread_read_failed")
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_THREADS_FAILED)
+    return
+  }
+  if (isReleasedUpdate(ctx)) return
+  const thread = response.threads.find(
+    (candidate) => candidate.applicationId === applicationId
+  )
+  if (!response.enabled || !thread) {
+    clearReplySelection(ctx)
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_THREAD_UNAVAILABLE)
+    return
+  }
 
+  try {
+    for (const chunk of formatApplicationThreadTranscript(thread)) {
+      if (!(await replyOnce(ctx, chunk))) return
+    }
+    if (
+      !(await replyOnce(ctx, BOT_TEXTS.APPLICATION_REPLY_PROMPT, {
+        reply_markup: getApplicationReplyPromptKeyboard(),
+      }))
+    )
+      return
+    if (isReleasedUpdate(ctx)) return
     ctx.session.applicationMessaging = {
       ...ctx.session.applicationMessaging,
       selectedApplicationId: applicationId,
       selectedAt: deps.now(),
       hasThreads: true,
     }
-    for (const chunk of formatApplicationThreadTranscript(thread)) {
-      await ctx.reply(chunk)
-    }
-    await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_PROMPT, {
-      reply_markup: getApplicationReplyPromptKeyboard(),
-    })
-  } catch (error) {
-    console.error(
-      "[applicationMessageReply] thread selection failed:",
-      getSafeErrorDetails(error)
-    )
-    await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_FAILED)
+  } catch {
+    console.error("[applicationMessageReply] thread_display_failed")
   }
 }
 
@@ -249,7 +323,7 @@ async function handleSelectedThreadReply(
 
   if (deps.now() - state.selectedAt > REPLY_SELECTION_TTL_MS) {
     clearReplySelection(ctx)
-    await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_EXPIRED, {
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_REPLY_EXPIRED, {
       reply_markup: new InlineKeyboard().text(
         APPLICATION_THREADS_BUTTON_TEXT,
         applicationThreadsCallback()
@@ -260,55 +334,30 @@ async function handleSelectedThreadReply(
 
   if (ctx.message?.text === APPLICATION_REPLY_CANCEL_TEXT) {
     clearReplySelection(ctx)
-    await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_CANCELLED)
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_REPLY_CANCELLED)
     return
   }
 
   const text = ctx.message?.text
   if (!text) return
   if (text.length > APPLICATION_MESSAGE_MAX_LENGTH) {
-    await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_TOO_LONG, {
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_REPLY_TOO_LONG, {
       reply_markup: getApplicationReplyPromptKeyboard(),
     })
     return
   }
 
-  try {
-    const result = await deps.receiveReply({
+  const result = await receiveReplyOnce(
+    ctx,
+    {
       ...getTelegramIdentity(ctx),
       telegramMessageId: ctx.message.message_id,
       applicationId,
       text,
-    })
-    if (!result.accepted) {
-      clearReplySelection(ctx)
-      await ctx.reply(BOT_TEXTS.APPLICATION_THREAD_UNAVAILABLE)
-      return
-    }
-    if (result.reason === "text_required") {
-      await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_TEXT_ONLY, {
-        reply_markup: getApplicationReplyPromptKeyboard(),
-      })
-      return
-    }
-
-    clearReplySelection(ctx)
-    ctx.session.applicationMessaging = {
-      ...ctx.session.applicationMessaging,
-      hasThreads: true,
-    }
-    await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_RECEIVED, {
-      reply_markup: getApplicationReplySuccessKeyboard(applicationId),
-    })
-  } catch (error) {
-    console.error(
-      "[applicationMessageReply] selected reply failed:",
-      getSafeErrorDetails(error)
-    )
-    await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_FAILED, {
-      reply_markup: getApplicationReplyPromptKeyboard(),
-    })
-  }
+    },
+    deps
+  )
+  await showReplyResult(ctx, result, applicationId, true)
 }
 
 async function showApplicationThreads(
@@ -316,11 +365,20 @@ async function showApplicationThreads(
   page: number,
   deps: ApplicationMessagingDependencies
 ) {
+  if (isReleasedUpdate(ctx)) return
+  let response: Awaited<ReturnType<typeof listApplicationMessageThreads>>
   try {
-    const response = await deps.listThreads({
+    response = await deps.listThreads({
       ...getTelegramIdentity(ctx),
       page,
     })
+  } catch {
+    console.error("[applicationMessageReply] thread_list_failed")
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_THREADS_FAILED)
+    return
+  }
+  if (isReleasedUpdate(ctx)) return
+  try {
     ctx.session.applicationMessaging = {
       ...ctx.session.applicationMessaging,
       hasThreads: response.enabled && response.threads.length > 0,
@@ -328,7 +386,7 @@ async function showApplicationThreads(
     }
 
     if (!response.enabled || response.threads.length === 0) {
-      await ctx.reply(BOT_TEXTS.APPLICATION_THREADS_EMPTY)
+      await replyOnce(ctx, BOT_TEXTS.APPLICATION_THREADS_EMPTY)
       return
     }
 
@@ -350,21 +408,17 @@ async function showApplicationThreads(
     if (page > 0 || response.hasMore) keyboard.row()
     keyboard.text("Основное меню", applicationMainCallback())
 
-    await ctx.reply(BOT_TEXTS.APPLICATION_THREADS_TITLE, {
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_THREADS_TITLE, {
       reply_markup: keyboard,
     })
-  } catch (error) {
-    console.error(
-      "[applicationMessageReply] thread list failed:",
-      getSafeErrorDetails(error)
-    )
-    await ctx.reply(BOT_TEXTS.APPLICATION_REPLY_FAILED)
+  } catch {
+    console.error("[applicationMessageReply] thread_list_display_failed")
   }
 }
 
 async function showApplicantMainMenu(ctx: MyContext) {
   if (ctx.session.user) {
-    await ctx.reply(BOT_TEXTS.APPLICATION_WORK_MENU_HINT, {
+    await replyOnce(ctx, BOT_TEXTS.APPLICATION_WORK_MENU_HINT, {
       reply_markup: new InlineKeyboard().text(
         "Открыть основное меню",
         JSON.stringify({ command: BOT_COMMANDS.MENU })
@@ -372,7 +426,7 @@ async function showApplicantMainMenu(ctx: MyContext) {
     })
     return
   }
-  await ctx.reply(BOT_TEXTS.APPLICATION_MAIN_MENU, {
+  await replyOnce(ctx, BOT_TEXTS.APPLICATION_MAIN_MENU, {
     reply_markup: new InlineKeyboard().text(
       APPLICATION_THREADS_BUTTON_TEXT,
       applicationThreadsCallback()
@@ -384,23 +438,41 @@ async function refreshThreadAvailability(
   ctx: MyContext,
   deps: ApplicationMessagingDependencies
 ) {
+  if (isReleasedUpdate(ctx)) return
   try {
     const response = await deps.listThreads({
       ...getTelegramIdentity(ctx),
       page: 0,
     })
+    if (isReleasedUpdate(ctx)) return
     ctx.session.applicationMessaging = {
       ...ctx.session.applicationMessaging,
       hasThreads: response.enabled && response.threads.length > 0,
       threadAvailabilityCheckedAt: deps.now(),
     }
-  } catch (error) {
+  } catch {
     if (process.env.API_DEBUG === "true") {
-      console.error(
-        "[applicationMessageReply] availability refresh failed:",
-        getSafeErrorDetails(error)
-      )
+      console.error("[applicationMessageReply] availability_read_failed")
     }
+  }
+}
+
+async function replyOnce(
+  ctx: MyContext,
+  text: string,
+  options?: Parameters<MyContext["reply"]>[1]
+): Promise<boolean> {
+  if (isReleasedUpdate(ctx)) return false
+  try {
+    await ctx.reply(
+      text,
+      ctx.session.awaitingPasswordMenuReset ? undefined : options,
+      getUpdateAbortSignal(ctx)
+    )
+    return !isReleasedUpdate(ctx)
+  } catch {
+    console.error("[applicationMessageReply] telegram_display_failed")
+    return false
   }
 }
 
