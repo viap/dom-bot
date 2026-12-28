@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rtk proxy grep *)",
+      "Bash(rtk proxy npx tsc --noEmit -p tsconfig.json)",
+      "Bash(openspec validate *)",
+      "mcp__playwright__browser_wait_for",
+      "Bash(shasum *)",
+      "mcp__playwright__browser_snapshot",
+      "mcp__jira__jira_get_issue",
+      "Bash(openspec instructions *)",
+      "Bash(rtk proxy openspec validate *)",
+      "Bash(rtk proxy openspec instructions *)",
+      "Bash(npx tsc --noEmit -p tsconfig.json)",
+      "mcp__jira__jira_search",
+      "Bash(npm view *)",
+      "Bash(rtk proxy npx tsc --noEmit)",
+      "Bash(openspec show *)",
+      "Bash(openspec status *)",
+      "mcp__claude_ai_Claude_Docs__read",
+      "Bash(openspec list *)",
+      "Bash(rtk proxy openspec status *)"
+    ]
+  }
+}
