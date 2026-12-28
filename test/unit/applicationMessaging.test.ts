@@ -663,7 +663,7 @@ describe("application Telegram messaging", () => {
     )
   })
 
-  it("keeps a failed selected reply active for a safe retry", async () => {
+  it("keeps an unknown selected reply active and asks to check history before retry", async () => {
     let attempts = 0
     const middleware = createApplicationMessageReplyMiddleware({
       listThreads: async () => ({
@@ -702,7 +702,7 @@ describe("application Telegram messaging", () => {
       telegram.byMethod("sendMessage").map((call) => call.payload.text),
       [
         BOT_TEXTS.APPLICATION_REPLY_PROMPT,
-        BOT_TEXTS.APPLICATION_REPLY_FAILED,
+        BOT_TEXTS.APPLICATION_REPLY_UNKNOWN,
         BOT_TEXTS.APPLICATION_REPLY_RECEIVED,
       ]
     )
@@ -993,7 +993,7 @@ describe("application routes during menu recovery", () => {
             receiveReply: async (input) => {
               actions.push(input.text!)
               if (input.text === "error") throw new Error("unavailable")
-              return { accepted: input.text === "ok", applicationId }
+              return { accepted: input.text === "ok", stored: input.text === "ok", applicationId }
             },
           }),
         })
@@ -1089,7 +1089,7 @@ describe("application routes during menu recovery", () => {
             received.push(input.text!)
             if (mode === "retry" && received.length === 1)
               throw new Error("retry")
-            return { accepted: mode !== "refused", applicationId }
+            return { accepted: mode !== "refused", stored: mode !== "refused", applicationId }
           },
         })
       const first = recoveryBot(storage, {

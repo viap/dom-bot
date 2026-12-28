@@ -76,6 +76,46 @@ afterEach(() => {
 })
 
 describe("NotificationListener message delivery", () => {
+  it("MSG-03/04: completes an authorized service send after trash, including plain fallback, but refuses a new claim", async t => {
+    t.mock.method(console, "error", () => undefined)
+    const internals = NotificationListener as unknown as {
+      getNotificationRecipient: () => Promise<{ userId: string; chatId: string } | undefined>
+      sendNotificationOfReceipt: () => Promise<boolean>
+    }
+    let hidden = false
+    let claims = 0
+    const sends: unknown[] = []
+    t.mock.method(internals, "getNotificationRecipient", async (_notice: unknown, skipped: Set<string>) =>
+      skipped.size ? undefined : { userId: "synthetic-user", chatId: "123" })
+    t.mock.method(internals, "sendNotificationOfReceipt", async () => {
+      claims++
+      if (hidden) return false
+      hidden = true // The receipt won; trash completes before Telegram starts.
+      return true
+    })
+    listener.bot = { api: { sendMessage: async (_chat: string, _text: string, options?: unknown) => {
+      assert.equal(hidden, true)
+      sends.push(options)
+      if (sends.length === 1) throw new Error("Synthetic entity rejection")
+      return { message_id: 700 }
+    } } }
+    const notice = () => ({
+      _id: "synthetic-notice", type: "message", message: "Synthetic application",
+      messageEntities: [{ type: "text_link", offset: 0, length: 9, url: "https://example.test/application" }],
+      roles: [], recipients: [], received: [], eligibleUserIds: ["synthetic-user"],
+    })
+    const first = notice()
+    await listener.makeEffect(first)
+    assert.deepEqual(first.received, ["synthetic-user"])
+    assert.equal(sends.length, 2)
+    assert.ok(sends[0])
+    assert.equal(sends[1], undefined)
+    // A preloaded candidate still needs the server's current receipt decision.
+    await listener.makeEffect(notice())
+    assert.equal(claims, 2)
+    assert.equal(sends.length, 2)
+  })
+
   it("builds the full broadcast message with the raw URL entity", () => {
     const url =
       "https://docs.google.com/presentation/d/1bpbpc5ipIrwF0QZY2E4XWddTmAkz6Cg2Lb4x8UjQK00/edit?usp=drive_link"
