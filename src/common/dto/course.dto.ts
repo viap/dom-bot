@@ -3,13 +3,28 @@ import type { PriceDto } from "@/common/dto/price.dto"
 import type { TherapyRequestDto } from "@/common/dto/therapyRequest.dto"
 import type { UserDto } from "@/common/dto/user.dto"
 
+export type SystemArchiveReason = "assignment_timeout" | "initial_cleanup"
+export type LinkedRestore = {
+  expectedVersion: string
+  targetOwner: string | null
+}
+export type LinkedRestoreReceipt = TransitionReceipt & {
+  operationId: string
+  inputVersion: string
+  assignmentRevision: number
+  handoffRevision: number
+  expectedVersion: string
+}
 export type TransitionAction = "archive" | "restore"
 export type CourseAction = TransitionAction | "continueAcceptance"
 type ClientStatus = "active" | "archived"
 type RequestStatus = "pending" | "accepted" | "archived"
 
 export type ArchiveFilter = { status?: "archived" }
-export type RequestQueueFilter = ArchiveFilter & { accepted?: boolean }
+export type RequestQueueFilter = ArchiveFilter & {
+  accepted?: boolean
+  attention?: boolean
+}
 
 export type ClientRow = ClientDto & {
   clientEntryId?: string
@@ -57,8 +72,15 @@ type HealthyDetail = CourseIds & {
     at: string
     by: string
     comment?: string
+    reason?: SystemArchiveReason
+    inputVersion?: string
   }[]
-  archive?: { archivedAt: string; archivedBy: string; comment?: string }
+  archive?: {
+    archivedAt: string
+    archivedBy: string
+    comment?: string
+    reason?: SystemArchiveReason
+  }
 }
 
 type RestrictedDetail = {
@@ -97,6 +119,8 @@ export type ClientDetail = Omit<ClientDto, "user"> & {
   )
 
 export type RequestDetail = TherapyRequestDto & {
+  linkedRestore?: LinkedRestore
+  restoreReceipt?: LinkedRestoreReceipt
   status: RequestStatus
   acceptancePending?: boolean
 } & (HealthyDetail | (RestrictedDetail & { clientEntryId?: string | null }))
@@ -108,4 +132,10 @@ export type AcceptChoice =
 export type CourseTarget = { entryId: string } | { requestId: string }
 export type TransitionCommand =
   | { action: "archive"; expectedVersion: string; comment?: string }
-  | { action: "restore"; expectedVersion: string; comment?: never }
+  | {
+      action: "restore"
+      expectedVersion: string
+      comment?: never
+      operationId?: string
+      targetOwner?: string | null
+    }

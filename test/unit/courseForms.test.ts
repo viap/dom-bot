@@ -37,18 +37,38 @@ const row = {
   status: "pending",
   allowedActions: ["archive"],
 }
+const assignment = {
+  expectedAssignmentRevision: null,
+  expectedCourseVersion: detailVersion,
+  expectedOwner: ownerId,
+  context: "personal",
+} as const
+const continuation = {
+  operationId: "e".repeat(24),
+  assignmentRevision: null,
+  owner: ownerId,
+  inputVersion: detailVersion,
+}
 const detail = {
   ...row,
   clientEntryId: null,
   therapyRequestId: requestId,
   psychologistId: ownerId,
   transitionedAt: null,
-  history: [{ comment: "PRIVATE_HISTORY" }],
+  history: [
+    {
+      action: "archive",
+      at: "2026-12-01T10:00:00.000Z",
+      by: ownerId,
+      comment: "PRIVATE_HISTORY",
+    },
+  ],
 }
 const unfinished = {
   ...makeTherapyRequest({ _id: requestId, psychologist: profile }),
   status: "pending",
   caseCode: "ACCEPTANCE_PENDING",
+  acceptanceContinuation: continuation,
   acceptancePending: true,
   allowedActions: ["continueAcceptance"],
 }
@@ -194,7 +214,9 @@ describe(
     for (const action of ["entry1", "separate", "back"] as const) {
       it("uses the displayed choice: " + action, async (t) => {
         const h = harness(t, (c) =>
-          c.data ? created : rejectHttp(c, 409, challenge)
+          JSON.parse(c.data || "{}")?.mode
+            ? created
+            : rejectHttp(c, 409, challenge)
         )
         await h.openAccept()
         const menu = h.screen()
@@ -204,7 +226,7 @@ describe(
         )
         assert.deepEqual(
           h.requests().map((c) => c.data),
-          [undefined]
+          [assignment]
         )
         for (const button of menu.buttons) {
           assert.doesNotMatch(button.text, /PRIVATE|BEARER/i)
@@ -236,7 +258,7 @@ describe(
               : { mode: "separate", expectedVersion: version }
           assert.deepEqual(
             h.requests().map((c) => c.data),
-            [undefined, body]
+            [assignment, { ...body, ...assignment }]
           )
           assert.ok(
             h
@@ -265,7 +287,7 @@ describe(
     ]) {
       it("closes the confirmation and refreshes after " + code, async (t) => {
         const h = harness(t, (c) =>
-          !c.data
+          !JSON.parse(c.data || "{}")?.mode
             ? rejectHttp(c, 409, challenge)
             : rejectHttp(c, code === "forbidden" ? 403 : 409, {
                 statusCode: 409,
@@ -327,7 +349,7 @@ describe(
       )
     }
 
-    it("confirms a pending request from its own guarded detail before a bodyless continuation", async (t) => {
+    it("confirms a pending request from its own guarded detail before a separately confirmed continuation", async (t) => {
       const h = harness(
         t,
         () => created,
@@ -341,12 +363,12 @@ describe(
       await h.click("resume", id)
       assert.deepEqual(
         h.requests().map((c) => c.data),
-        [undefined]
+        [{ continuation }]
       )
       assert.match(h.texts(), /Заявка принята/)
     })
 
-    it("reads visible acceptance after a lost response without sending another bodyless command", async (t) => {
+    it("reads visible acceptance after a lost response without sending another command", async (t) => {
       let committed = false
       const h = harness(
         t,
@@ -392,7 +414,7 @@ describe(
       await h.openAccept()
       const writes = h.requests()
       assert.equal(writes.length, 1)
-      assert.equal(writes[0].data, undefined)
+      assert.deepEqual(writes[0].data, assignment)
       const path = "/therapy-requests/" + requestId
       assert.ok(writes[0].url?.endsWith(path + "/accept"))
       const after = h.mock.calls.slice(h.mock.calls.indexOf(writes[0]) + 1)
@@ -404,17 +426,17 @@ describe(
       assert.doesNotMatch(h.texts(), /Заявка принята\./)
     })
 
-    it("shows a completed bodyless result only for true", async (t) => {
+    it("shows a completed result only for true", async (t) => {
       const h = harness(t, () => created)
       await h.openAccept()
       assert.deepEqual(
         h.requests().map((c) => c.data),
-        [undefined]
+        [assignment]
       )
       assert.match(h.texts(), /Заявка принята\./)
     })
 
-    it("offers bodyless continuation only while authorized detail still identifies unfinished acceptance", async (t) => {
+    it("offers operation-bound continuation only while authorized detail still identifies unfinished acceptance", async (t) => {
       let active = true
       const h = harness(
         t,
@@ -443,8 +465,9 @@ describe(
         const h = harness(
           t,
           (c) => {
-            if (!c.data) return rejectHttp(c, 409, challenge)
             if (submitted) return created
+            if (!JSON.parse(c.data || "{}")?.mode)
+              return rejectHttp(c, 409, challenge)
             submitted = true
             if (variant === "timeout") return timeout(c)
             const hint =
@@ -478,7 +501,9 @@ describe(
                   },
                 })
               : ok({
-                  ...unfinished,
+                  ...(variant === "busy-other" || variant === "busy-missing"
+                    ? detail
+                    : unfinished),
                   _id: c.url?.endsWith(otherRequest) ? otherRequest : requestId,
                 })
         )
@@ -491,12 +516,14 @@ describe(
           assert.deepEqual(
             h.requests().map((c) => c.data),
             [
-              undefined,
-              ...Array(2).fill({
+              assignment,
+              {
                 mode: "attach",
                 clientEntryId: second,
                 expectedVersion: version,
-              }),
+                ...assignment,
+              },
+              { continuation },
             ]
           )
         } else {
@@ -508,13 +535,7 @@ describe(
             h.mock.calls
               .slice(-1)
               .map((c) => [c.method, new URL(c.url!).pathname]),
-            [
-              [
-                "get",
-                "/therapy-requests/" +
-                  (variant === "busy-missing" ? requestId : otherRequest),
-              ],
-            ]
+            [["get", "/therapy-requests/" + requestId]]
           )
           assert.equal(h.requests().length, 2)
         }

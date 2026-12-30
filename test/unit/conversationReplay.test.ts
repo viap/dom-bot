@@ -265,7 +265,12 @@ describe("persisted conversation replay", () => {
 
         await send("Заявки")
 
-        assert.equal(mock.calls.length, callsBeforeReplay)
+        assert.deepEqual(
+          mock.calls
+            .slice(callsBeforeReplay)
+            .map(({ method, url }) => [method, new URL(url!).pathname]),
+          [["get", "/therapy-requests/queues/attention"]]
+        )
         assert.ok(telegram.byMethod("sendMessage").length > sentBeforeReplay)
       } finally {
         mock.restore()
@@ -361,7 +366,7 @@ describe("persisted conversation replay", () => {
     const { telegram, send } = makeBot(async (ctx, next) => {
       if (hangNext) {
         hangNext = false
-        await new Promise(() => {})
+        await new Promise(() => undefined)
       }
       await auth(ctx, next)
     }, 30)

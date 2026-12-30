@@ -1,3 +1,4 @@
+import { requireAssignmentSelection } from "@/api/controllerTherapyRequests/assignmentSelection"
 import { safeCourseExternal } from "@/api/common/courseOutcome"
 import {
   reportCourseWriteFailure,
@@ -70,11 +71,17 @@ const therapyRequestTransfer: BotConversation = {
                 current,
                 therapyRequest._id,
                 therapyRequest.handoffSelection,
-                { action: "redirect", target }
+                { action: "redirect", target },
+                therapyRequest.assignmentSelection
               )
             : Boolean(
                 await updateTherapyRequest(current, therapyRequest._id, {
                   psychologist: target,
+                  ...requireAssignmentSelection(
+                    current,
+                    therapyRequest.assignmentSelection,
+                    "transfer"
+                  ),
                 })
               )
       )

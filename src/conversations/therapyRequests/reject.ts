@@ -21,8 +21,10 @@ const therapyRequestReject: BotConversation = {
         const answer = await coursePrompt(
           conversation,
           ctx,
-          "Отклонить заявку и вернуть её для выбора другого психолога?",
-          [{ label: "Отклонить заявку", action: "confirm" }]
+          therapyRequest.handoffSelection
+            ? "Вернуть администратору для выбора другого психолога?"
+            : "Вернуть заявку администратору?",
+          [{ label: "Вернуть администратору", action: "confirm" }]
         )
         if (answer.action !== "confirm")
           return courseMenuResult(answer.ctx, answer.action)
@@ -35,14 +37,19 @@ const therapyRequestReject: BotConversation = {
               ctx,
               therapyRequest._id,
               therapyRequest.handoffSelection,
-              { action: "decline" }
+              { action: "decline" },
+              therapyRequest.assignmentSelection
             )
-          : rejectTherapyRequest(ctx, therapyRequest._id)
+          : rejectTherapyRequest(
+              ctx,
+              therapyRequest._id,
+              therapyRequest.assignmentSelection
+            )
       )
       if (outcome.kind === "success") {
         await ctx.reply(
           outcome.value
-            ? "Заявка отклонена."
+            ? "Заявка возвращена администратору."
             : "Карточка изменилась. Откройте список заново."
         )
         return { ctx, stepsBack: 2 }
@@ -50,7 +57,7 @@ const therapyRequestReject: BotConversation = {
       await reportCourseWriteFailure(
         ctx,
         outcome,
-        "Не удалось отклонить заявку."
+        "Не удалось вернуть заявку администратору."
       )
     },
 }

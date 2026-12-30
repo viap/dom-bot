@@ -20,14 +20,34 @@ export function getMongoIntegrationConfig():
   return { url, dbName }
 }
 
+export function getReminderIntegrationConfig() {
+  const config = getMongoIntegrationConfig()
+  if (!config) return undefined
+  const uri = new URL(config.url)
+  if (
+    uri.protocol !== "mongodb:" ||
+    !["127.0.0.1", "localhost", "[::1]"].includes(uri.hostname) ||
+    uri.username ||
+    uri.password ||
+    uri.search ||
+    uri.hash ||
+    !["", "/", "/" + config.dbName].includes(uri.pathname) ||
+    !/(^|_)test(_|$)/i.test(config.dbName)
+  )
+    throw new Error("Expected a dedicated local reminder test database")
+  return config
+}
+
 export async function createMongoIntegrationConnection() {
   const config = getMongoIntegrationConfig()
   if (!config) return undefined
 
-  const connection = await mongoose.createConnection(config.url, {
-    dbName: config.dbName,
-    serverSelectionTimeoutMS: 5000,
-  }).asPromise()
+  const connection = await mongoose
+    .createConnection(config.url, {
+      dbName: config.dbName,
+      serverSelectionTimeoutMS: 5000,
+    })
+    .asPromise()
 
   await getSessions(connection).deleteMany({})
 

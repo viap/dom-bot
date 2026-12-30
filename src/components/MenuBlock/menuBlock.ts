@@ -1,3 +1,6 @@
+import { getAttentionRequests } from "@/api/controllerTherapyRequests/getAttentionRequests"
+import { getReminderTherapyRequest } from "@/api/controllerTherapyRequests/reminderTherapyRequest"
+import { safeCourseExternal } from "@/api/common/courseOutcome"
 import { safeExternal } from "@/common/utils/safeExternal"
 import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
 import { PropType } from "@/api/type/propType"
@@ -27,6 +30,7 @@ import {
   loadCourseMenu,
 } from "./submenus/browseCourseQueue"
 import {
+  type CourseSelection,
   canReadCourseQueue,
   idOrNull,
   isCourseQueue,
@@ -535,7 +539,53 @@ export default class MenuBlock {
       return link
     })
 
-    if (!itemKey && deepLink && "requestCard" in deepLink) {
+    if (!itemKey && deepLink && "reminder" in deepLink) {
+      const link = deepLink.reminder
+      const scope =
+        link.route === "p"
+          ? SUBMENU_TYPES.PSYCHOLOGIST_THERAPY_REQUESTS
+          : SUBMENU_TYPES.ALL_THERAPY_REQUESTS
+      const parent = this.findItem(
+        link.route === "p"
+          ? MENU_ITEM_TYPES.THERAPY_REQUESTS_NEW
+          : MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ATTENTION
+      )
+      if (!parent || !canReadCourseQueue(this.ctx, scope)) {
+        await this.ctx.reply("Карточка недоступна. Откройте список заново.")
+        return
+      }
+      const result = await safeCourseExternal(
+        this.conversation,
+        "read",
+        async (): Promise<CourseSelection | null> => {
+          const detail = await getReminderTherapyRequest(this.ctx, link)
+          if (detail.caseCode !== undefined) return null
+          return {
+            scope,
+            id: detail._id,
+            ownerId: idOrNull(detail.psychologistId),
+            linkedId: idOrNull(detail.clientEntryId),
+            userId: null,
+            status: detail.status,
+            version: detail.expectedVersion,
+            assignmentRevision: detail.assignmentRevision,
+            ...(link.route === "p" && detail.handoffSelection
+              ? { handoff: detail.handoffSelection }
+              : {}),
+          }
+        }
+      )
+      if (result.kind !== "success" || !result.value) {
+        await this.ctx.reply("Карточка недоступна. Откройте список заново.")
+        return
+      }
+      this.setCurrent(
+        MenuBlock.getPreparedMenu(
+          courseCardMenuItem("Заявка", result.value),
+          parent
+        )
+      )
+    } else if (!itemKey && deepLink && "requestCard" in deepLink) {
       const scope = SUBMENU_TYPES.PSYCHOLOGIST_THERAPY_REQUESTS
       const parent = this.findItem(MENU_ITEM_TYPES.THERAPY_REQUESTS_NEW)
       const owner = idOrNull(this.ctx.session.psychologist?._id)
@@ -564,6 +614,7 @@ export default class MenuBlock {
     }
 
     let keepGoing = true
+    let attentionChecked = false
     do {
       if (this.current.conversation) {
         try {
@@ -578,6 +629,33 @@ export default class MenuBlock {
         } catch (e) {
           this.conversation.log(BOT_ERRORS.CONVERSATION, getSafeErrorDetails(e))
           this.selectParent()
+        }
+      }
+
+      // A server without this HTTP resource keeps the original request menu.
+      // Record only support, never a row. Opening the queue always reads it again.
+      if (
+        !attentionChecked &&
+        this.current.key === MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS &&
+        this.currentItems.some(
+          (item) => item.key === MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ATTENTION
+        ) &&
+        canReadCourseQueue(this.ctx, SUBMENU_TYPES.ALL_THERAPY_REQUESTS)
+      ) {
+        const probe = await safeCourseExternal(
+          this.conversation,
+          "read",
+          async () => {
+            await getAttentionRequests(this.ctx, true)
+            return true
+          }
+        )
+        attentionChecked = true
+        if (probe.kind === "notFound") {
+          this.currentItems = this.currentItems.filter(
+            (item) =>
+              item.key !== MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ATTENTION
+          )
         }
       }
 
@@ -668,6 +746,18 @@ export default class MenuBlock {
     if (conversationResult?.closeMenu) return true
     if (conversationResult) {
       if (conversationResult.ctx) this.ctx = conversationResult.ctx
+      if (conversationResult.screen) {
+        const parent = conversationResult.screenParent
+          ? this.findItem(conversationResult.screenParent, this.menu)
+          : this.current.parent
+        this.setCurrent(
+          MenuBlock.getPreparedMenu(
+            conversationResult.screen,
+            parent ?? this.menu
+          )
+        )
+        return
+      }
       // FIXME: -------------------------- Might need to be removed:start --------------------------------- //
       // if (conversationResult.current) {
       //   Object.assign(this.current, conversationResult.current)

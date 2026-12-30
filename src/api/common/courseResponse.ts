@@ -1,9 +1,16 @@
+import {
+  exactDate,
+  isAssignmentRevision,
+  isAcceptanceContinuation,
+} from "@/api/controllerTherapyRequests/assignmentSelection"
 import type {
   ClientDetail,
   RequestDetail,
   CourseTarget,
   TransitionAction,
   TransitionReceipt,
+  LinkedRestoreReceipt,
+  TransitionCommand,
 } from "@/common/dto/course.dto"
 
 export function isCourseId(value: unknown): value is string {
@@ -36,6 +43,10 @@ export function requireCourseId(value: string): string {
 }
 
 export const conflictCodes = [
+  "ASSIGNMENT_STALE",
+  "ASSIGNMENT_INVALID",
+  "ASSIGNMENT_SELECTION_REQUIRED",
+  "ACCEPTANCE_CONTINUATION_STALE",
   "handoff_changed",
   "handoff_busy",
   "handoff_selection_required",
@@ -90,6 +101,9 @@ const privateCourseFields = new Set([
   "comment",
   "lastTransition",
   "acceptance",
+  "createdBy",
+  "reminders",
+  "reminderHistory",
 ])
 function omitPrivateCourseFields(value: unknown): void {
   if (!value || typeof value !== "object") return
@@ -142,6 +156,20 @@ export function courseDetail<T extends ClientDetail | RequestDetail>(
     if (privateCourseFields.has(field)) Reflect.deleteProperty(detail, field)
     else omitPrivateCourseFields(child)
   }
+  if ("_id" in detail) {
+    if (
+      (detail.assignmentRevision !== undefined &&
+        !isAssignmentRevision(detail.assignmentRevision)) ||
+      [detail.assignedAt, detail.waitingForClientAt].some(
+        (value) => value !== undefined && value !== null && !exactDate(value)
+      ) ||
+      (detail.canMarkWaiting !== undefined &&
+        typeof detail.canMarkWaiting !== "boolean") ||
+      (detail.acceptanceContinuation !== undefined &&
+        !isAcceptanceContinuation(detail.acceptanceContinuation))
+    )
+      return invalidResponse()
+  }
   if (detail.caseCode !== undefined) {
     if (
       !(
@@ -175,6 +203,42 @@ export function courseDetail<T extends ClientDetail | RequestDetail>(
     !isCourseVersion(detail.expectedVersion) ||
     !detail.allowedActions.every(isTransitionAction) ||
     (!personal && !sameId(detail.therapyRequestId, target.requestId))
+  )
+    return invalidResponse()
+  if (
+    detail.history?.some(
+      (event) =>
+        !isTransitionAction(event.action) ||
+        !exactDate(event.at) ||
+        (event.inputVersion !== undefined &&
+          !isCourseVersion(event.inputVersion)) ||
+        (event.by === "system:therapy-request-archive"
+          ? (personal && detail.therapyRequestId === null) ||
+            event.action !== "archive" ||
+            !isSystemArchiveReason(event.reason)
+          : !isCourseId(event.by) || event.reason !== undefined)
+    )
+  )
+    return invalidResponse()
+  if (
+    detail.archive &&
+    (!exactDate(detail.archive.archivedAt) ||
+      (detail.archive.archivedBy === "system:therapy-request-archive"
+        ? (personal && detail.therapyRequestId === null) ||
+          !isSystemArchiveReason(detail.archive.reason)
+        : !isCourseId(detail.archive.archivedBy) ||
+          detail.archive.reason !== undefined))
+  )
+    return invalidResponse()
+  if (
+    "_id" in detail &&
+    detail.linkedRestore &&
+    (detail.status !== "archived" ||
+      !detail.allowedActions.includes("restore") ||
+      !isCourseVersion(detail.linkedRestore.expectedVersion) ||
+      detail.linkedRestore.expectedVersion !== detail.expectedVersion ||
+      (detail.linkedRestore.targetOwner !== null &&
+        !isCourseId(detail.linkedRestore.targetOwner)))
   )
     return invalidResponse()
   // An interrupted operation needs its own original token and the API's current permission.
@@ -225,5 +289,46 @@ export function transitionReceipt(
     therapyRequestId,
     status,
     transitionedAt,
+  }
+}
+
+export function isSystemArchiveReason(
+  value: unknown
+): value is "assignment_timeout" | "initial_cleanup" {
+  return value === "assignment_timeout" || value === "initial_cleanup"
+}
+export const systemArchiveReasonText = {
+  assignment_timeout: "Автоматически архивирована через 30 дней без решения",
+  initial_cleanup: "Автоматически архивирована при разборе старых заявок",
+}
+
+export function linkedRestoreReceipt(
+  value: TransitionReceipt,
+  target: CourseTarget,
+  command: Extract<TransitionCommand, { action: "restore" }>
+): LinkedRestoreReceipt {
+  transitionReceipt(value, target, "restore")
+  const receipt = value as LinkedRestoreReceipt
+  if (
+    !("requestId" in target) ||
+    receipt.operationId !== command.operationId ||
+    receipt.inputVersion !== command.expectedVersion ||
+    receipt.psychologistId !== command.targetOwner ||
+    receipt.status !== "pending" ||
+    receipt.clientEntryId !== null ||
+    !Number.isSafeInteger(receipt.assignmentRevision) ||
+    receipt.assignmentRevision < (command.targetOwner ? 1 : 0) ||
+    !Number.isSafeInteger(receipt.handoffRevision) ||
+    receipt.handoffRevision < 1 ||
+    !isCourseVersion(receipt.expectedVersion)
+  )
+    return invalidResponse()
+  return {
+    ...transitionReceipt(value, target, "restore"),
+    operationId: receipt.operationId,
+    inputVersion: receipt.inputVersion,
+    assignmentRevision: receipt.assignmentRevision,
+    handoffRevision: receipt.handoffRevision,
+    expectedVersion: receipt.expectedVersion,
   }
 }

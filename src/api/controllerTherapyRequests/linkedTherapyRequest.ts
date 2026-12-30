@@ -1,4 +1,13 @@
 import {
+  requireAssignmentSelection,
+  requireAcceptanceContinuation,
+} from "@/api/controllerTherapyRequests/assignmentSelection"
+import type {
+  AssignmentSelection,
+  AcceptanceContinuation,
+  HandoffSelection,
+} from "@/common/dto/therapyRequest.dto"
+import {
   courseOk,
   courseDetail,
   confirmedBoolean,
@@ -9,7 +18,6 @@ import { getRequest } from "@/api/common/getRequest"
 import { postRequest } from "@/api/common/postRequest"
 import { API_PATHS } from "@/api/consts/apiPaths"
 import type { AcceptChoice, RequestDetail } from "@/common/dto/course.dto"
-import type { HandoffSelection } from "@/common/dto/therapyRequest.dto"
 import type { MyContext } from "@/common/types/myContext"
 
 export function isHandoffSelection(
@@ -48,15 +56,41 @@ export async function mutateLinkedTherapyRequest(
   selection: HandoffSelection,
   intent:
     | { action: "accept"; choice?: AcceptChoice }
-    | { action: "decline" }
-    | { action: "redirect"; target: string }
+    | { action: "decline" | "waiting" }
+    | { action: "redirect"; target: string },
+  assignment?: AssignmentSelection,
+  continuation?: AcceptanceContinuation
 ) {
   if (!isHandoffSelection(selection)) throw new InvalidCourseInput()
+  if (continuation) {
+    requireAcceptanceContinuation(ctx, continuation)
+    if (
+      intent.action !== "accept" ||
+      continuation.owner.toLowerCase() !== selection.owner.toLowerCase()
+    )
+      throw new InvalidCourseInput()
+  } else {
+    requireAssignmentSelection(
+      ctx,
+      assignment,
+      intent.action === "decline"
+        ? "reject"
+        : intent.action === "redirect"
+        ? "transfer"
+        : intent.action
+    )
+    if (assignment?.expectedOwner !== selection.owner)
+      throw new InvalidCourseInput()
+  }
   return confirmedBoolean(
     await postRequest(
       ctx,
       API_PATHS.therapyRequests.linked(id),
-      { ...selection, ...intent },
+      {
+        ...selection,
+        ...intent,
+        ...(continuation ? { continuation } : assignment),
+      },
       courseOk
     )
   )
