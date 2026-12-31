@@ -6,6 +6,7 @@ import {
   isCourseVersion,
   isTransitionAction,
   transitionReceipt,
+  linkedRestoreReceipt,
 } from "@/api/common/courseResponse"
 import { API_PATHS } from "@/api/consts/apiPaths"
 import type {
@@ -32,6 +33,11 @@ export async function transitionCourse(
       : API_PATHS.therapyRequests.one(target.requestId)
   const body = {
     expectedVersion: command.expectedVersion,
+    ...(command.action === "restore" &&
+      command.operationId && {
+        operationId: command.operationId,
+        targetOwner: command.targetOwner,
+      }),
     ...(command.action === "archive" &&
       command.comment !== undefined && { comment: command.comment }),
   }
@@ -41,5 +47,8 @@ export async function transitionCourse(
     body,
     courseOk
   )
-  return transitionReceipt(receipt, target, command.action)
+  const confirmed = transitionReceipt(receipt, target, command.action)
+  return command.action === "restore" && command.operationId
+    ? linkedRestoreReceipt(receipt, target, command)
+    : confirmed
 }

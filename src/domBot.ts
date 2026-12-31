@@ -1,3 +1,4 @@
+import { mongoReminderReports } from "@/components/NotificationListener/therapyReminders"
 import * as MongoStorage from "@grammyjs/storage-mongodb"
 import { config } from "dotenv"
 import { cwd } from "process"
@@ -18,6 +19,8 @@ config({ path: cwd() + "/config/.env" })
 /** DB CONNECTION */
 const connection = await DbConnection.getConnection()
 const sessions = getSessions(connection)
+const database = connection.db
+if (!database) throw new Error("MongoDB connection is unavailable")
 
 /** BOT */
 const domBot = createDomBot({
@@ -29,8 +32,11 @@ const domBot = createDomBot({
 await setDefaultBotCommands(domBot)
 await startNotificationListener(domBot, sessions, (bot, storage) =>
   NotificationListener.start(bot, storage, {
+    reminderReports: mongoReminderReports(
+      database.collection("therapy_reminder_reports")
+    ),
     assignmentReports: mongoAssignmentReports(
-      connection.db!.collection("application_assignment_reports")
+      database.collection("application_assignment_reports")
     ),
   })
 )

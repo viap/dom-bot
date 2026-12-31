@@ -6,7 +6,11 @@ import {
   safeCourseExternal,
   type CourseFailure,
 } from "@/api/common/courseOutcome"
-import { isCourseId, isCourseVersion } from "@/api/common/courseResponse"
+import {
+  isCourseId,
+  isCourseVersion,
+  isRequestManagement,
+} from "@/api/common/courseResponse"
 import { getClientDetail } from "@/api/controllerPsychologists/clientEntry"
 import { getPsychologistClients } from "@/api/controllerPsychologists/getPsychologistClients"
 import { getAllTherapyRequests } from "@/api/controllerTherapyRequests/getAllTherapyRequests"
@@ -16,7 +20,11 @@ import {
   getLinkedTherapyRequest,
   isHandoffSelection,
 } from "@/api/controllerTherapyRequests/linkedTherapyRequest"
-import type { HandoffSelection } from "@/common/dto/therapyRequest.dto"
+import { isAssignmentRevision } from "@/api/controllerTherapyRequests/assignmentSelection"
+import type {
+  HandoffSelection,
+  RequestManagement,
+} from "@/common/dto/therapyRequest.dto"
 import { currentUserAlias } from "@/common/consts/currentUserAlias"
 import type {
   ClientDetail,
@@ -46,7 +54,9 @@ export type CourseSelection = {
   version?: string
   caseCode?: string
   requestActionDate?: string
+  assignmentRevision?: number | null
   handoff?: HandoffSelection
+  management?: RequestManagement
 }
 
 export const idOrNull = (id: unknown) =>
@@ -149,6 +159,8 @@ export async function loadCourseQueue(
             status: row.status,
             version: row.expectedVersion,
             handoff: undefined,
+            management: undefined,
+            assignmentRevision: undefined,
             caseCode:
               row.caseCode ??
               (row.acceptancePending ? "ACCEPTANCE_PENDING" : undefined),
@@ -170,6 +182,12 @@ export async function loadCourseQueue(
           userId: null,
           status: row.status,
           version: row.expectedVersion,
+          assignmentRevision: row.assignmentRevision,
+          management:
+            scope === SUBMENU_TYPES.ALL_THERAPY_REQUESTS &&
+            isRequestManagement(row.management)
+              ? row.management
+              : undefined,
           handoff: isHandoffSelection(row.handoffSelection)
             ? row.handoffSelection
             : undefined,
@@ -223,7 +241,11 @@ export async function loadCourseQueue(
               status: row.status,
               ...(isCourseVersion(row.version) ? { version: row.version } : {}),
               ...(row.caseCode ? { caseCode: row.caseCode } : {}),
+              ...(isAssignmentRevision(row.assignmentRevision)
+                ? { assignmentRevision: row.assignmentRevision }
+                : {}),
               ...(row.handoff ? { handoff: row.handoff } : {}),
+              ...(row.management ? { management: row.management } : {}),
               requestActionDate: requestActionDates?.get(id),
             }
           : null
@@ -238,7 +260,9 @@ export function courseReadError(error: CourseFailure, queue = false): string {
     case "forbidden":
       return "Доступ к разделу или карточке ограничен."
     case "notFound":
-      if (!queue) return "Карточка не найдена. Откройте список заново."
+      if (queue)
+        return "Этот раздел пока недоступен в API. Другие разделы меню доступны."
+      return "Карточка не найдена. Откройте список заново."
       break
     case "conflict":
       if (
@@ -264,12 +288,30 @@ function changedSelection(
   detail: ClientDetail | RequestDetail
 ): string | undefined {
   const request = "_id" in detail ? detail : undefined
+  if (
+    selection.management &&
+    (!request?.management ||
+      request.management.handoffRevision !==
+        selection.management.handoffRevision ||
+      request.expectedVersion !== selection.version ||
+      request.assignmentRevision !== selection.assignmentRevision)
+  )
+    return "Назначение изменилось. Откройте список заявок заново."
+  if (
+    request &&
+    selection.assignmentRevision !== undefined &&
+    request.assignmentRevision !== selection.assignmentRevision
+  )
+    return "Назначение изменилось. Откройте список заявок заново."
   if (selection.handoff) {
     const latest = request?.handoffSelection
     if (
       latest?.owner === selection.handoff.owner &&
       latest.revision === selection.handoff.revision &&
-      detail.status === selection.status
+      detail.status === selection.status &&
+      (selection.version === undefined ||
+        detail.expectedVersion === selection.version) &&
+      detail.caseCode === selection.caseCode
     )
       return
     return "Назначение изменилось. Откройте список заявок заново."

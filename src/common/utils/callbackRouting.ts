@@ -1,3 +1,5 @@
+import { isReminderLink } from "@/api/controllerTherapyRequests/reminderTherapyRequest"
+import type { ReminderLink } from "@/common/dto/therapyRequest.dto"
 import { isCourseId } from "@/api/common/courseResponse"
 import { BOT_COMMANDS } from "@/common/enums/botCommands"
 import { BOT_ERRORS } from "@/common/enums/botErrors"
@@ -31,6 +33,18 @@ export async function handleCallbackData(
         await ctx.conversation.reenter(CONVERSATION_NAMES.TERMS_AGREEMENT)
         return true
     }
+  } else if (Array.isArray(data.tr)) {
+    const [route, requestId, assignmentRevision] = data.tr
+    const reminder = { route, requestId, assignmentRevision } as ReminderLink
+    if (
+      data.tr.length !== 3 ||
+      !isReminderLink(reminder) ||
+      ctx.chat?.type !== "private"
+    )
+      return false
+    ctx.session.menuDeepLink = { reminder }
+    await ctx.conversation.reenter(CONVERSATION_NAMES.SELECT_MENU_ITEM)
+    return true
   } else if (Array.isArray(data.requestCard)) {
     const [requestId, revision] = data.requestCard
     if (

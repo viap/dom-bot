@@ -36,6 +36,8 @@ export async function reportCourseWriteFailure(
     case "conflict":
       if (
         failure.code === "VERSION_STALE" ||
+        failure.code === "ASSIGNMENT_STALE" ||
+        failure.code === "ASSIGNMENT_SELECTION_REQUIRED" ||
         failure.code === "CHOICE_STALE" ||
         failure.code === "handoff_changed" ||
         failure.code === "handoff_selection_required" ||

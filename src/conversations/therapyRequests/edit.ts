@@ -1,4 +1,5 @@
 import { safeCourseExternal } from "@/api/common/courseOutcome"
+import { manageTherapyRequest } from "@/api/controllerTherapyRequests/manageTherapyRequest"
 import {
   reportCourseWriteFailure,
   type CourseSubmitGuard,
@@ -25,6 +26,8 @@ const therapyRequestEdit: BotConversation = {
       conversation: Conversation<MyContext>,
       ctx: MyContext
     ): Promise<ConversationResult | undefined> => {
+      if (therapyRequest.management && (!guard || !(await guard(ctx))))
+        return { ctx, stepsBack: 2 }
       const inputs = [
         {
           name: "name",
@@ -53,12 +56,18 @@ const therapyRequestEdit: BotConversation = {
         conversation,
         "write",
         async () =>
-          Boolean(
-            await updateTherapyRequest(current, therapyRequest._id, {
-              name: formResult.data.name,
-              descr: formResult.data.descr,
-            })
-          )
+          therapyRequest.management
+            ? manageTherapyRequest(current, therapyRequest, {
+                action: "edit",
+                name: formResult.data.name,
+                descr: formResult.data.descr,
+              })
+            : Boolean(
+                await updateTherapyRequest(current, therapyRequest._id, {
+                  name: formResult.data.name,
+                  descr: formResult.data.descr,
+                })
+              )
       )
       if (outcome.kind === "success") {
         await current.reply("Заявка изменена.")

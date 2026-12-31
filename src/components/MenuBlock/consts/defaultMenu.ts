@@ -24,6 +24,7 @@ const defaultMenu = {
       items: [
         mappedMenuItemsList[MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_NEW],
         mappedMenuItemsList[MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ACCEPTED],
+        mappedMenuItemsList[MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ATTENTION],
         mappedMenuItemsList[MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ARCHIVE],
       ],
     },

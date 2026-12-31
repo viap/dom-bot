@@ -7,6 +7,7 @@ import { createDomBot } from "@/createDomBot"
 import { CURRENCIES } from "@/common/enums/currencies"
 import { ROLES } from "@/common/enums/roles"
 import type { SessionData } from "@/common/types/sessionData"
+import type { RequestManagement } from "@/common/dto/therapyRequest.dto"
 import { getLocalDateString } from "@/common/utils/getLocalDateString"
 import { getLocalTimeString } from "@/common/utils/getLocalTimeString"
 import { parseRuDate } from "@/common/utils/parseRuDate"
@@ -173,6 +174,13 @@ function harness(
     legacyClick: async (action: string, messageId = screen().id) =>
       bot.handleUpdate(
         callbackUpdate("course:" + action, { messageId, updateId: ++updateId })
+      ),
+    clickReminder: async (route: "p" | "m", id: string, revision: number) =>
+      bot.handleUpdate(
+        callbackUpdate(JSON.stringify({ tr: [route, id, revision] }), {
+          messageId: screen().id,
+          updateId: ++updateId,
+        })
       ),
     clickAssignment: async (id: string, revision: number) =>
       bot.handleUpdate(
@@ -615,7 +623,7 @@ describe("full therapy request text", { timeout: 10000 }, () => {
       if (failedDecline) {
         await h.click("row0")
         await h.click("action1")
-        assert.match(h.screen().text, /Отклонить заявку и вернуть/)
+        assert.match(h.screen().text, /Вернуть администратору для выбора/)
       }
 
       // The watchdog timer is unref'd in production.
@@ -901,7 +909,7 @@ describe(
         async (t) => {
           const archivedCard = card(entryId, "archived")
           const key = "101/201"
-          let protectedId: number
+          let protectedId: number | undefined = undefined
           const h = harness(
             t,
             (_c, path) =>
@@ -1101,6 +1109,14 @@ describe(
           assert.deepEqual(
             h.calls().map((c) => [new URL(c.url!).pathname, c.params]),
             [
+              ...(section === "Заявки"
+                ? [
+                    [
+                      "/therapy-requests/queues/attention",
+                      { offset: 0, limit: 1 },
+                    ],
+                  ]
+                : []),
               [path, { accepted: false }],
               [path, { accepted: true }],
               [path, { status: "archived" }],
@@ -1136,9 +1152,10 @@ describe(
       await h.send("/menu")
       await h.clickAssignment(requestId, handoffSelection.revision)
 
-      assert.deepEqual(h.calls().map(({ url }) => new URL(url!).pathname), [
-        linkedPath,
-      ])
+      assert.deepEqual(
+        h.calls().map(({ url }) => new URL(url!).pathname),
+        [linkedPath]
+      )
       const detail = h.sentMessages().at(-2)!.payload
       const text = String(detail.text)
       assert.match(text, /Тестовая заявка/)
@@ -1181,11 +1198,14 @@ describe(
       assert.match(h.screen().text, /Заявитель не оставил комментарий/)
       assert.match(h.screen().text, /Семейная терапия/)
       assert.match(h.screen().text, /https:\/\/t\.me\/legacy_client/)
-      assert.deepEqual(h.screen().items.map(({ text }) => text), [
-        "Принять заявку",
-        "Отклонить заявку",
-        "Перенаправить заявку",
-      ])
+      assert.deepEqual(
+        h.screen().items.map(({ text }) => text),
+        [
+          "Принять заявку",
+          "Вернуть администратору",
+          "Передать другому психологу",
+        ]
+      )
     })
 
     it("keeps a stale or revoked assignment button from showing a card", async (t) => {
@@ -1208,18 +1228,25 @@ describe(
       assert.doesNotMatch(h.messages(), /Тестовая заявка|Открыть WhatsApp/)
     })
 
-    it("TH-01: a retained accepted handoff keeps the psychologist's client and sessions readable", async t => {
+    it("TH-01: a retained accepted handoff keeps the psychologist's client and sessions readable", async (t) => {
       const handoffSelection = { owner: ownerId.toLowerCase(), revision: 3 }
       const accepted = { ...request(requestId, "accepted"), handoffSelection }
       const session = makeTherapySession({
-        _id: "7".repeat(24), client: user, psychologist: profile,
-        clientEntryId: entryId, descr: "Сохранённая синтетическая встреча",
+        _id: "7".repeat(24),
+        client: user,
+        psychologist: profile,
+        clientEntryId: entryId,
+        descr: "Сохранённая синтетическая встреча",
         dateTime: Date.parse(instant),
       })
       // The API contract after application trash retains these therapy DTOs.
-      const client = { ...card(entryId), therapyRequestId: requestId, personSessionCount: 1,
+      const client = {
+        ...card(entryId),
+        therapyRequestId: requestId,
+        personSessionCount: 1,
         therapyRequest: { _id: requestId, createdAt: instant },
-        sessions: [{ _id: session._id, dateTime: session.dateTime }] }
+        sessions: [{ _id: session._id, dateTime: session.dateTime }],
+      }
       const h = harness(t, (config, path) => {
         if (path === "/therapy-requests/psychologist/me") return ok([accepted])
         if (path === "/therapy-requests/linked/" + requestId) {
@@ -1235,7 +1262,9 @@ describe(
       await h.send("/menu", "Мои заявки", "Принятые заявки")
       await h.click("row0")
       assert.match(h.screen().text, /Заявка принята: да/)
-      assert.ok(h.screen().items.every(({ text }) => !text.startsWith("Принять")))
+      assert.ok(
+        h.screen().items.every(({ text }) => !text.startsWith("Принять"))
+      )
       await h.send("/menu", "Мои клиенты", "Список клиентов")
       await h.click("row0")
       assert.match(h.screen().text, /Сессии с клиентом: 1/)
@@ -1295,7 +1324,7 @@ describe(
       })
     }
 
-    for (const button of ["Принять", "Отклонить"] as const) {
+    for (const button of ["Принять", "Вернуть"] as const) {
       it(
         "uses a plain date on the request action and sends the current request on one press: " +
           button,
@@ -1310,12 +1339,16 @@ describe(
             h.screen().items.map(({ text }) => text),
             [
               "Принять заявку от 02.12.2026",
-              "Отклонить заявку от 02.12.2026",
-              "Перенаправить заявку",
+              "Вернуть администратору от 02.12.2026",
+              "Передать другому психологу",
               "Закрыть до принятия",
             ]
           )
-          await h.send(button + " заявку от 02.12.2026")
+          await h.send(
+            button === "Принять"
+              ? "Принять заявку от 02.12.2026"
+              : "Вернуть администратору от 02.12.2026"
+          )
           assert.deepEqual(
             h.writes().map(({ url }) => new URL(url!).pathname),
             [
@@ -1355,7 +1388,10 @@ describe(
       for (const [index, label] of actionLabels.entries()) {
         await h.click("row" + index)
         assert.equal(h.screen().items[0].text, "Принять заявку от " + label)
-        assert.equal(h.screen().items[1].text, "Отклонить заявку от " + label)
+        assert.equal(
+          h.screen().items[1].text,
+          "Вернуть администратору от " + label
+        )
         await h.click("back")
       }
       assert.equal(h.writes().length, 0)
@@ -2757,3 +2793,894 @@ describe(
     }
   }
 )
+
+// Reminder acceptance runs through the real middleware, cloned session replay,
+// displayed reply keyboard and HTTP adapter; no Telegram connection is opened.
+describe("therapy request reminders menu", { timeout: 10000 }, () => {
+  const decision = {
+    expectedAssignmentRevision: 7,
+    expectedCourseVersion: version,
+    expectedOwner: ownerId,
+    context: "personal",
+  }
+  const current = () => ({
+    ...request(),
+    assignmentRevision: 7,
+    assignedAt: instant,
+    waitingForClientAt: null as string | null,
+    canMarkWaiting: true,
+  })
+  it("marks waiting once from the displayed card with the original choice, preserving the other actions", async (t) => {
+    const row = current()
+    const h = harness(t, (config, path) => {
+      if (config.method === "post") {
+        assert.equal(path, `/therapy-requests/${requestId}/waiting-for-client`)
+        assert.deepEqual(JSON.parse(config.data), decision)
+        row.waitingForClientAt = instant
+        row.canMarkWaiting = false
+        return ok(true)
+      }
+      return ok(structuredClone(path.endsWith("/me") ? [row] : row))
+    })
+    await h.send("/menu", "Мои заявки", "Новые заявки")
+    await h.click("row0")
+    assert.ok(h.screen().items.some((b) => b.text === "Ожидаю ответа клиента"))
+    assert.match(h.screen().text, /Дата назначения.*02.12.2026/)
+    await h.send("Ожидаю ответа клиента")
+    assert.equal(h.writes().length, 1)
+    assert.ok(!h.screen().items.some((b) => b.text === "Ожидаю ответа клиента"))
+    assert.match(h.screen().text, /Ожидаю ответа клиента.*02.12.2026/)
+    assert.ok(h.screen().items.some((b) => b.text.startsWith("Принять")))
+    assert.ok(h.screen().items.some((b) => b.text.startsWith("Вернуть")))
+    assert.ok(
+      h.screen().items.some((b) => b.text === "Передать другому психологу")
+    )
+    await h.send("Ожидаю ответа клиента")
+    assert.equal(h.writes().length, 1)
+    assert.equal(row.assignedAt, instant)
+    assert.equal(row.assignmentRevision, 7)
+  })
+  for (const action of [
+    "Принять заявку от 02.12.2026",
+    "Ожидаю ответа клиента",
+    "Вернуть администратору от 02.12.2026",
+    "Передать другому психологу",
+  ]) {
+    it("rejects old A→B→A selection before " + action, async (t) => {
+      const row = current()
+      const h = harness(t, (_config, path) =>
+        ok(structuredClone(path.endsWith("/me") ? [row] : row))
+      )
+      await h.send("/menu", "Мои заявки", "Новые заявки")
+      await h.click("row0")
+      row.assignmentRevision = 9
+      await h.send(action)
+      assert.equal(h.writes().length, 0)
+      assert.match(h.messages(), /Назначение изменилось/)
+    })
+  }
+  it("keeps old API reads but offers no assignment mutations when revision is absent", async (t) => {
+    const row: ReturnType<typeof current> & { assignmentRevision?: number } =
+      current()
+    Reflect.deleteProperty(row, "assignmentRevision")
+    const h = harness(t, (_config, path) =>
+      ok(structuredClone(path.endsWith("/me") ? [row] : row))
+    )
+    await h.send("/menu", "Мои заявки", "Новые заявки")
+    await h.click("row0")
+    assert.match(h.screen().text, /Тестовая заявка/)
+    assert.ok(
+      !h
+        .screen()
+        .items.some((b) => /Принять|Вернуть|Передать|Ожидаю/.test(b.text))
+    )
+    assert.equal(h.writes().length, 0)
+  })
+  for (const route of ["p", "m"] as const)
+    it(
+      "opens exact reminder route " + route + " and returns to its queue",
+      async (t) => {
+        const row = current()
+        const roles = route === "m" ? [ROLES.ADMIN] : [ROLES.PSYCHOLOGIST]
+        const h = harness(
+          t,
+          (config, path) => {
+            if (path.includes("/reminders/")) {
+              assert.equal(path, `/therapy-requests/reminders/${requestId}`)
+              assert.deepEqual(config.params, { route, assignmentRevision: 7 })
+              return ok(row)
+            }
+            if (path.endsWith("/attention"))
+              return { ...ok([row]), headers: { "x-total-count": "1" } }
+            return ok(structuredClone(path.endsWith("/me") ? [row] : row))
+          },
+          roles
+        )
+        await h.send("/menu")
+        await h.clickReminder(route, requestId, 7)
+        assert.match(h.screen().text, /Тестовая заявка/)
+        await h.click("back")
+        assert.match(
+          h.screen().text,
+          route === "p" ? /Новые заявки/ : /Требуют внимания/
+        )
+      }
+    )
+  it("rejects stale reminder without disclosing a request and cleans private content after role loss", async (t) => {
+    const row = current()
+    const h = harness(t, (config, path) => {
+      if (path.includes("/reminders/")) return rejectHttp(config, 404, {})
+      return ok(structuredClone(path.endsWith("/me") ? [row] : row))
+    })
+    await h.send("/menu")
+    const start = h.sentMessages().length
+    await h.clickReminder("p", requestId, 6)
+    assert.doesNotMatch(
+      JSON.stringify(h.sentMessages().slice(start)),
+      /Тестовая заявка|Need help/
+    )
+    await h.send("/menu", "Мои заявки", "Новые заявки")
+    await h.click("row0")
+    h.actor.roles = [ROLES.ACCOUNTANT]
+    const offset = h.allCalls().length
+    await h.send("Ожидаю ответа клиента")
+    assert.equal(h.writes().length, 0)
+    assert.doesNotMatch(h.allCalls().slice(offset), /Need help/)
+  })
+  for (const state of ["missing", "forbidden", "empty", "legacy-full"] as const)
+    it("distinguishes attention response " + state, async (t) => {
+      const h = harness(
+        t,
+        (config, path) => {
+          assert.equal(path, "/therapy-requests/queues/attention")
+          if (state === "missing" || state === "forbidden")
+            return rejectHttp(config, state === "missing" ? 404 : 403, {})
+          return state === "empty"
+            ? { ...ok([]), headers: { "x-total-count": "0" } }
+            : ok([request()])
+        },
+        [ROLES.EDITOR]
+      )
+      await h.send("/menu", "Заявки")
+      if (state === "missing") {
+        assert.deepEqual(
+          h.screen().items.map((b) => b.text),
+          ["Новые заявки", "Принятые заявки", "Архив"]
+        )
+        assert.equal(h.calls().length, 1)
+        return
+      }
+      assert.deepEqual(
+        h
+          .screen()
+          .items.map((b) => b.text)
+          .slice(0, 4),
+        ["Новые заявки", "Принятые заявки", "Требуют внимания", "Архив"]
+      )
+      await h.send("Требуют внимания")
+      assert.match(
+        h.screen().text,
+        state === "forbidden"
+          ? /ограничен/
+          : state === "empty"
+          ? /Список пуст/
+          : /Не удалось загрузить/
+      )
+      assert.doesNotMatch(h.screen().text, /Тестовая заявка/)
+      assert.equal(h.calls().length, 2)
+    })
+  for (const button of ["Перейти к клиенту", "Добавить сессию"])
+    it("offers the verified accepted pair: " + button, async (t) => {
+      let accepted = false
+      const pending = current()
+      const acceptedRequest = {
+        ...pending,
+        accepted: true,
+        status: "accepted",
+        clientEntryId: entryId,
+      }
+      const client = {
+        ...card(entryId),
+        psychologistId: ownerId,
+        therapyRequestId: requestId,
+        therapyRequest: {
+          _id: requestId,
+          descr: "Need help",
+          createdAt: instant,
+        },
+        sessions: [],
+      }
+      const h = harness(t, (config, path) => {
+        if (config.method === "post") {
+          accepted = true
+          return { status: 201, data: true }
+        }
+        if (path === `/psychologists/me/clients/${entryId}`) return ok(client)
+        if (path.startsWith("/therapy-sessions")) return ok([])
+        if (path === "/psychologists/me/clients") return ok([client])
+        return ok(
+          path.endsWith("/me")
+            ? [accepted ? acceptedRequest : pending]
+            : accepted
+            ? acceptedRequest
+            : pending
+        )
+      })
+      await h.send("/menu", "Мои заявки", "Новые заявки")
+      await h.click("row0")
+      await h.click("action0")
+      assert.match(
+        h.screen().text,
+        /Заявка принята\.\s+Клиент добавлен в ваш список\. Теперь вы можете вести учёт сессий и комиссии\./
+      )
+      assert.deepEqual(
+        h.screen().items.map((b) => b.text),
+        ["Добавить сессию", "Перейти к клиенту"]
+      )
+      assert.equal(h.writes().length, 1)
+      await h.send(button)
+      assert.equal(h.writes().length, 1)
+      assert.ok(
+        h
+          .calls()
+          .some((c) => c.url?.endsWith(`/psychologists/me/clients/${entryId}`))
+      )
+      if (button === "Перейти к клиенту")
+        assert.match(h.screen().text, /Синтетический клиент/)
+      else assert.ok(h.screen().text.length > 0)
+    })
+})
+
+describe("linked system archive restoration", { timeout: 10000 }, () => {
+  for (const targetOwner of [ownerId, null])
+    for (const result of [
+      "ack",
+      "lost",
+      "repeat",
+      "reserved",
+      "request-written",
+      "wrong-revision",
+      "different-target",
+    ] as const) {
+      it(`keeps exact restore operation for ${
+        targetOwner === null ? "unassigned" : "previous owner"
+      }: ${result}`, async (t) => {
+        const initial = {
+          ...request(requestId, "archived", false),
+          assignmentRevision: 7,
+          linkedRestore: { expectedVersion: version, targetOwner },
+          archive: {
+            archivedAt: instant,
+            archivedBy: "system:therapy-request-archive",
+            reason: "assignment_timeout",
+          },
+          history: [
+            {
+              action: "archive",
+              at: instant,
+              by: "system:therapy-request-archive",
+              reason: "assignment_timeout",
+            },
+          ],
+        }
+        let current: Record<string, unknown> = initial
+        const bodies: Record<string, unknown>[] = []
+        const h = harness(
+          t,
+          (config, path) => {
+            if (config.method === "post") {
+              assert.equal(path, `/therapy-requests/${requestId}/restore`)
+              const body = JSON.parse(config.data)
+              assert.equal(body.targetOwner, targetOwner)
+              assert.equal(body.expectedVersion, version)
+              assert.match(body.operationId, /^[0-9a-f-]{36}$/)
+              bodies.push(body)
+              const restored = {
+                therapyRequestId: requestId,
+                clientEntryId: null,
+                psychologistId: targetOwner,
+                status: "pending",
+                transitionedAt: instant,
+                operationId: body.operationId,
+                inputVersion: version,
+                assignmentRevision:
+                  result === "wrong-revision" ? 12 : targetOwner ? 8 : 7,
+                handoffRevision: targetOwner ? 5 : 4,
+                expectedVersion: altVersion,
+              }
+              if (result !== "repeat" || bodies.length > 1)
+                current = {
+                  ...initial,
+                  ...restored,
+                  psychologist: targetOwner ? profile : null,
+                  archive: undefined,
+                  history: undefined,
+                  linkedRestore: undefined,
+                  allowedActions: [],
+                  restoreReceipt: restored,
+                }
+              if (
+                (result === "reserved" || result === "request-written") &&
+                bodies.length === 1
+              ) {
+                current = {
+                  ...(result === "reserved" ? initial : current),
+                  caseCode: "REQUEST_LINK_INVALID",
+                  allowedActions: [],
+                }
+                for (const key of [
+                  "expectedVersion",
+                  "history",
+                  "archive",
+                  "linkedRestore",
+                  "restoreReceipt",
+                ])
+                  delete current[key]
+              }
+              if (result === "different-target")
+                current = {
+                  ...current,
+                  psychologistId: otherOwner,
+                  psychologist: { _id: otherOwner },
+                  expectedVersion: "9".repeat(64),
+                }
+              if (
+                (result === "lost" ||
+                  result === "different-target" ||
+                  result === "repeat" ||
+                  result === "reserved" ||
+                  result === "request-written") &&
+                bodies.length === 1
+              )
+                throw new AxiosError("lost", "ETIMEDOUT", config)
+              return ok(restored)
+            }
+            return ok(
+              structuredClone(
+                path === "/therapy-requests" ? [current] : current
+              )
+            )
+          },
+          [ROLES.ADMIN]
+        )
+        await h.send("/menu", "Заявки", "Архив")
+        await h.click("row0")
+        assert.match(
+          h.screen().text,
+          /Автоматически архивирована через 30 дней без решения/
+        )
+        await h.click("restore")
+        assert.match(
+          h.screen().text,
+          targetOwner ? /прежнему психологу/ : /без назначенного психолога/
+        )
+        await h.click("confirmTransition")
+        if (
+          result === "repeat" ||
+          result === "reserved" ||
+          result === "request-written"
+        ) {
+          await h.click("repeat")
+          assert.deepEqual(bodies[0], bodies[1])
+        }
+        if (result === "different-target" || result === "wrong-revision") {
+          assert.ok(
+            !h.screen().items.some((b) => b.text.startsWith("Повторить"))
+          )
+          assert.doesNotMatch(h.messages(), /Заявка восстановлена/)
+        } else assert.match(h.messages(), /Заявка восстановлена/)
+        assert.equal(
+          bodies.length,
+          ["repeat", "reserved", "request-written"].includes(result) ? 2 : 1
+        )
+      })
+    }
+})
+
+describe("separate acceptance continuation confirmation", () => {
+  for (const linked of [false, true])
+    for (const change of ["none", "operation", "revision", "cancel"] as const) {
+      it(`${
+        linked ? "linked" : "ordinary"
+      } rejects changed or cancelled continuation: ${change}`, async (t) => {
+        const continuation = {
+          operationId: "e".repeat(24),
+          owner: ownerId.toLowerCase(),
+          assignmentRevision: 7,
+          inputVersion: version,
+        }
+        const base = request()
+        Reflect.deleteProperty(base, "expectedVersion")
+        let row = {
+          ...base,
+          assignmentRevision: 7,
+          acceptancePending: true,
+          caseCode: "ACCEPTANCE_PENDING",
+          allowedActions: ["continueAcceptance"],
+          acceptanceContinuation: continuation,
+          ...(linked
+            ? {
+                handoffSelection: { owner: ownerId.toLowerCase(), revision: 3 },
+              }
+            : {}),
+        }
+        const h = harness(t, (config, path) => {
+          if (config.method === "post") {
+            const body = JSON.parse(config.data)
+            assert.deepEqual(
+              body,
+              linked
+                ? {
+                    owner: ownerId.toLowerCase(),
+                    revision: 3,
+                    action: "accept",
+                    continuation,
+                  }
+                : { continuation }
+            )
+            return { status: linked ? 200 : 201, data: true }
+          }
+          return ok(structuredClone(path.endsWith("/me") ? [row] : row))
+        })
+        await h.send("/menu", "Мои заявки", "Новые заявки")
+        await h.click("row0")
+        await h.click("action0")
+        assert.equal(h.writes().length, 0)
+        if (change === "operation")
+          row = {
+            ...row,
+            acceptanceContinuation: {
+              ...continuation,
+              operationId: "f".repeat(24),
+            },
+          }
+        if (change === "revision")
+          row = {
+            ...row,
+            assignmentRevision: 8,
+            acceptanceContinuation: { ...continuation, assignmentRevision: 8 },
+          }
+        if (change === "cancel") row = { ...row, allowedActions: [] }
+        await h.click("resume")
+        assert.equal(h.writes().length, change === "none" ? 1 : 0)
+        assert.match(
+          h.messages(),
+          change === "none"
+            ? /Заявка принята/
+            : /изменилась|Назначение изменилось/
+        )
+      })
+    }
+})
+
+it("linked acceptance after a lost reply repeats the saved input and resolves the new handoff before showing both buttons", async (t) => {
+  const original = {
+    ...request(),
+    assignmentRevision: 7,
+    handoffSelection: { owner: ownerId.toLowerCase(), revision: 3 },
+  }
+  const accepted = {
+    ...original,
+    accepted: true,
+    status: "accepted",
+    clientEntryId: entryId,
+    handoffSelection: { owner: ownerId.toLowerCase(), revision: 4 },
+  }
+  const client = {
+    ...card(entryId),
+    psychologistId: ownerId,
+    therapyRequestId: requestId,
+    therapyRequest: { _id: requestId, createdAt: instant },
+    sessions: [],
+  }
+  let committed = false
+  const bodies: unknown[] = []
+  const h = harness(t, (config, path) => {
+    if (config.method === "post") {
+      bodies.push(JSON.parse(config.data))
+      if (!committed) {
+        committed = true
+        throw new AxiosError("lost", "ETIMEDOUT", config)
+      }
+      assert.deepEqual(bodies[1], bodies[0])
+      return ok(true)
+    }
+    if (path === `/psychologists/me/clients/${entryId}`) return ok(client)
+    if (path === "/therapy-requests/psychologist/me")
+      return ok([committed ? accepted : original])
+    assert.equal(path, `/therapy-requests/linked/${requestId}`)
+    if (committed && config.params.revision === 3)
+      return rejectHttp(config, 409, {
+        statusCode: 409,
+        code: "handoff_changed",
+      })
+    return ok(committed ? accepted : original)
+  })
+  await h.send("/menu", "Мои заявки", "Новые заявки")
+  await h.click("row0")
+  await h.click("action0")
+  await h.send("Принять заявку")
+  assert.equal(bodies.length, 1)
+  assert.doesNotMatch(h.messages(), /Заявка принята\./)
+  await h.click("repeat")
+  assert.equal(bodies.length, 2)
+  assert.deepEqual(
+    h.screen().items.map((b) => b.text),
+    ["Добавить сессию", "Перейти к клиенту"]
+  )
+})
+
+for (const [linked, confirmed] of [
+  [false, true],
+  [true, true],
+  [true, false],
+] as const)
+  it(`repeats only the confirmed continuation after a lost reply: linked=${linked}, acknowledged=${confirmed}`, async (t) => {
+    const continuation = {
+      operationId: "e".repeat(24),
+      assignmentRevision: 7,
+      owner: ownerId.toLowerCase(),
+      inputVersion: version,
+    }
+    const base = request()
+    Reflect.deleteProperty(base, "expectedVersion")
+    const pending = {
+      ...base,
+      assignmentRevision: 7,
+      acceptancePending: true,
+      caseCode: "ACCEPTANCE_PENDING",
+      allowedActions: ["continueAcceptance"],
+      acceptanceContinuation: continuation,
+      ...(linked
+        ? { handoffSelection: { owner: ownerId.toLowerCase(), revision: 3 } }
+        : {}),
+    }
+    const accepted = {
+      ...request(),
+      assignmentRevision: 7,
+      accepted: true,
+      status: "accepted",
+      clientEntryId: entryId,
+      ...(linked
+        ? { handoffSelection: { owner: ownerId.toLowerCase(), revision: 4 } }
+        : {}),
+    }
+    const client = {
+      ...card(entryId),
+      psychologistId: ownerId,
+      therapyRequestId: requestId,
+      therapyRequest: { _id: requestId, createdAt: instant },
+      sessions: [],
+    }
+    const bodies: unknown[] = []
+    let committed = false
+    const h = harness(t, (config, path) => {
+      if (config.method === "post") {
+        bodies.push(JSON.parse(config.data))
+        if (!committed) {
+          committed = true
+          throw new AxiosError("lost", "ETIMEDOUT", config)
+        }
+        if (!confirmed)
+          return rejectHttp(config, 409, { code: "CONTINUATION_STALE" })
+        return { status: linked ? 200 : 201, data: true }
+      }
+      if (path === `/psychologists/me/clients/${entryId}`) return ok(client)
+      if (path === "/therapy-requests/psychologist/me")
+        return ok([committed ? accepted : pending])
+      if (linked && committed && config.params.revision === 3)
+        return rejectHttp(config, 409, { code: "handoff_changed" })
+      return ok(committed ? accepted : pending)
+    })
+    await h.send("/menu", "Мои заявки", "Новые заявки")
+    await h.click("row0")
+    await h.click("action0")
+    assert.equal(bodies.length, 0)
+    await h.click("resume")
+    assert.equal(bodies.length, 1)
+    assert.doesNotMatch(h.messages(), /Заявка принята\./)
+    await h.click("repeat")
+    assert.deepEqual(bodies, [
+      linked
+        ? {
+            owner: ownerId.toLowerCase(),
+            revision: 3,
+            action: "accept",
+            continuation,
+          }
+        : { continuation },
+      linked
+        ? {
+            owner: ownerId.toLowerCase(),
+            revision: 3,
+            action: "accept",
+            continuation,
+          }
+        : { continuation },
+    ])
+    if (confirmed)
+      assert.deepEqual(
+        h.screen().items.map((button) => button.text),
+        ["Добавить сессию", "Перейти к клиенту"]
+      )
+    else assert.doesNotMatch(h.messages(), /Заявка принята\./)
+  })
+
+describe("linked general management D7", { timeout: 10000 }, () => {
+  const generalPath = "/therapy-requests"
+  const managePath = `${generalPath}/${requestId}/manage`
+  const linked = (assigned = true) => ({
+    ...request(requestId, "pending", assigned),
+    name: "Изменённое имя",
+    descr: "Изменённый запрос",
+    assignmentRevision: 7,
+    assignedAt: assigned ? instant : null,
+    allowedActions: [],
+    management: {
+      handoffRevision: 3,
+      actions: ["transfer", "edit", "close", "delete"],
+    } as RequestManagement | undefined,
+  })
+  const common = (owner: string | null = ownerId) => ({
+    context: "general",
+    expectedAssignmentRevision: 7,
+    expectedCourseVersion: version,
+    expectedOwner: owner,
+    handoffRevision: 3,
+  })
+  const read = (path: string, row: ReturnType<typeof linked>) => {
+    if (path.endsWith("/attention"))
+      return {
+        ...ok([structuredClone(row)]),
+        headers: { "x-total-count": "1" },
+      }
+    if (path === generalPath) return ok([structuredClone(row)])
+    if (path === "/psychologists")
+      return ok([
+        makePsychologist({
+          _id: otherOwner,
+          user: makeUser({ name: "Другой психолог" }),
+        }),
+      ])
+    assert.ok(
+      path === `${generalPath}/${requestId}` ||
+        path === `${generalPath}/reminders/${requestId}`
+    )
+    return ok(structuredClone(row))
+  }
+  const open = async (
+    h: ReturnType<typeof harness>,
+    queue = "Новые заявки"
+  ) => {
+    await h.send("/menu", "Заявки", queue)
+    await h.click("row0")
+  }
+
+  for (const role of [ROLES.ADMIN, ROLES.EDITOR]) {
+    for (const queue of ["Новые заявки", "Требуют внимания", "m"]) {
+      it(`${role} opens management from ${queue}, with server permissions`, async (t) => {
+        const row = linked()
+        const h = harness(
+          t,
+          (config, path) => {
+            if (path.includes("/reminders/"))
+              assert.deepEqual(config.params, {
+                route: "m",
+                assignmentRevision: 7,
+              })
+            return read(path, row)
+          },
+          [role]
+        )
+        if (queue === "m") {
+          await h.send("/menu")
+          await h.clickReminder("m", requestId, 7)
+        } else await open(h, queue)
+        assert.match(h.screen().text, /Изменённое имя/)
+        assert.match(h.screen().text, /Изменённый запрос/)
+        assert.deepEqual(
+          h.screen().items.map(({ text }) => text),
+          [
+            "Передать другому психологу",
+            "Редактировать заявку",
+            "Закрыть до принятия",
+            ...(role === ROLES.ADMIN ? ["Удалить заявку от 02.12.2026"] : []),
+          ]
+        )
+        assert.equal(h.writes().length, 0)
+      })
+    }
+  }
+
+  for (const action of ["transfer", "edit", "close", "delete"] as const) {
+    it(`dispatches ${action} once with original versions and latest token`, async (t) => {
+      const row = linked(false)
+      const h = harness(
+        t,
+        (config, path) => {
+          if (config.method !== "get") {
+            assert.equal(path, managePath)
+            assert.equal(config.method, "post")
+            return ok(true)
+          }
+          return read(path, row)
+        },
+        [action === "delete" ? ROLES.ADMIN : ROLES.EDITOR]
+      )
+      await open(h)
+      if (action === "transfer")
+        await h.send("Передать другому психологу", "Другой психолог")
+      if (action === "edit")
+        await h.send("Редактировать заявку", "запрос >", "Новый текст")
+      if (action === "close" || action === "delete") {
+        await h.send(
+          action === "close"
+            ? "Закрыть до принятия"
+            : "Удалить заявку от 02.12.2026"
+        )
+        if (action === "close") await h.send("Причина закрытия")
+        assert.equal(h.writes().length, 0)
+        assert.match(
+          h.screen().text,
+          /Исходное обращение с сайта и его история сохранятся/
+        )
+        await h.click("confirm")
+      }
+      const writes = h.writes()
+      assert.equal(writes.length, 1)
+      assert.deepEqual(writes[0].data, {
+        ...common(null),
+        action,
+        ...(action === "transfer" ? { psychologist: otherOwner } : {}),
+        ...(action === "edit" ? { name: row.name, descr: "Новый текст" } : {}),
+        ...(action === "close" ? { comment: "Причина закрытия" } : {}),
+      })
+      const submissionRead = h
+        .calls()
+        .filter(
+          (call) => call.method === "get" && call.url?.endsWith(`/${requestId}`)
+        )
+        .at(-1)!
+      assert.equal(
+        (writes[0].headers as { Authorization: string }).Authorization,
+        (submissionRead.headers as { Authorization: string }).Authorization
+      )
+      assert.notEqual(
+        (writes[0].headers as { Authorization: string }).Authorization,
+        "Bearer BEARER_FOR_4"
+      )
+      assert.match(h.screen().text, /Новые заявки/)
+      await h.send("Подтвердить")
+      assert.equal(h.writes().length, 1)
+    })
+  }
+
+  for (const action of ["close", "delete"] as const) {
+    it(`cancels ${action} without a write`, async (t) => {
+      const row = linked()
+      const h = harness(t, (_config, path) => read(path, row), [ROLES.ADMIN])
+      await open(h)
+      await h.send(
+        action === "close"
+          ? "Закрыть до принятия"
+          : "Удалить заявку от 02.12.2026"
+      )
+      if (action === "close") await h.send("Комментарий")
+      await h.click("back")
+      assert.equal(h.writes().length, 0)
+      assert.match(h.screen().text, /Изменённое имя/)
+    })
+  }
+
+  for (const phase of ["opening", "submission"]) {
+    for (const change of [
+      "version",
+      "assignment",
+      "handoff",
+      "owner",
+      "permission",
+      "missing",
+    ]) {
+      it(`rejects changed ${change} at ${phase}`, async (t) => {
+        const row = linked()
+        const h = harness(t, (_config, path) => read(path, row), [ROLES.EDITOR])
+        if (phase === "opening") await h.send("/menu", "Заявки", "Новые заявки")
+        else {
+          await open(h)
+          await h.send("Редактировать заявку", "запрос >")
+        }
+        if (change === "version") row.expectedVersion = altVersion
+        if (change === "assignment") row.assignmentRevision++
+        if (change === "handoff") row.management!.handoffRevision++
+        if (change === "owner") {
+          row.psychologist = null
+          row.psychologistId = null
+        }
+        if (change === "permission") row.management!.actions = []
+        if (change === "missing") delete row.management
+        if (phase === "opening") await h.click("row0")
+        else await h.send("Не отправлять")
+        assert.equal(h.writes().length, 0)
+        assert.ok(
+          !h.screen().items.some(({ text }) => text === "Редактировать заявку")
+        )
+      })
+    }
+  }
+
+  it("rechecks close and delete after confirmation", async (t) => {
+    const row = linked()
+    const h = harness(t, (_config, path) => read(path, row), [ROLES.ADMIN])
+    await open(h)
+    await h.send("Удалить заявку от 02.12.2026")
+    row.management!.actions = ["close"]
+    await h.click("confirm")
+    assert.equal(h.writes().length, 0)
+    await h.click("row0")
+    await h.send("Закрыть до принятия", "Комментарий")
+    row.management!.handoffRevision++
+    await h.click("confirm")
+    assert.equal(h.writes().length, 0)
+  })
+
+  for (const result of [
+    false,
+    "true",
+    { status: "archived" },
+    "transport",
+    "unauthorized",
+  ] as const) {
+    it(`does not confirm or retry management outcome ${JSON.stringify(
+      result
+    )}`, async (t) => {
+      const row = linked()
+      const h = harness(
+        t,
+        (config, path) => {
+          if (config.method === "post") {
+            if (result === "transport")
+              throw new AxiosError("lost", "ECONNRESET", config)
+            if (result === "unauthorized") return rejectHttp(config, 401, {})
+            return ok(
+              typeof result === "string" ? JSON.stringify(result) : result
+            )
+          }
+          return read(path, row)
+        },
+        [ROLES.ADMIN]
+      )
+      await open(h)
+      await h.send("Удалить заявку от 02.12.2026")
+      await h.click("confirm")
+      assert.equal(h.writes().length, 1)
+      assert.doesNotMatch(h.messages(), /Заявка удалена\./)
+      assert.match(h.messages(), /не подтверждён|ограничен/)
+      await h.send("Подтвердить", "/menu")
+      assert.equal(h.writes().length, 1)
+    })
+  }
+
+  it("keeps cleared description, old read-only cards and role-loss recovery safe", async (t) => {
+    const row = linked(false)
+    row.descr = ""
+    const h = harness(t, (_config, path) => read(path, row), [ROLES.ADMIN])
+    await open(h)
+    assert.doesNotMatch(h.screen().text, /Изменённый запрос|Need help/)
+    await h.send("Редактировать заявку", "запрос >")
+    h.actor.roles = [ROLES.ACCOUNTANT]
+    await h.send("Не сохранять")
+    assert.equal(h.writes().length, 0)
+    h.actor.roles = [ROLES.ADMIN]
+    delete row.management
+    await open(h)
+    assert.ok(
+      !h
+        .screen()
+        .items.some(({ text }) =>
+          /Передать|Редактировать|Удалить|Закрыть/.test(text)
+        )
+    )
+    await h.send("Удалить заявку от 02.12.2026", "Подтвердить")
+    assert.equal(h.writes().length, 0)
+  })
+})

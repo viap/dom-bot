@@ -1,3 +1,5 @@
+import { ROLES } from "@/common/enums/roles"
+import { makeUser, makePsychologist } from "../helpers/fixtures"
 import assert from "node:assert/strict"
 import { afterEach, beforeEach, describe, it } from "node:test"
 import { AxiosError } from "axios"
@@ -17,7 +19,13 @@ import {
 } from "../helpers/courseApi"
 
 describe("replay-safe course failures", () => {
-  const ctx = makeContext({ session: { token: "PRIVATE_JWT" } })
+  const ctx = makeContext({
+    session: {
+      token: "PRIVATE_JWT",
+      user: makeUser({ roles: [ROLES.PSYCHOLOGIST] }),
+      psychologist: makePsychologist({ _id: ownerId }),
+    },
+  })
   const conversation = makeFakeConversation() as never
   let apiUrl: string | undefined
   beforeEach(() => {
@@ -35,7 +43,12 @@ describe("replay-safe course failures", () => {
     )
     try {
       const outcome = await safeCourseExternal(conversation, "write", () =>
-        acceptTherapyRequest(ctx, requestId)
+        acceptTherapyRequest(ctx, requestId, undefined, {
+          expectedAssignmentRevision: null,
+          expectedCourseVersion: version,
+          expectedOwner: ownerId,
+          context: "personal",
+        })
       )
       assert.equal(mock.calls.length, 1)
       assert.doesNotMatch(

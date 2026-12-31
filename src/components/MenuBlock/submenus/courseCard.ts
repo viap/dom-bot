@@ -1,3 +1,10 @@
+import { systemArchiveReasonText } from "@/api/common/courseResponse"
+import { canManageRequest } from "@/api/controllerTherapyRequests/manageTherapyRequest"
+import {
+  assignmentSelection,
+  exactDate,
+  isAcceptanceContinuation,
+} from "@/api/controllerTherapyRequests/assignmentSelection"
 import { getTherapySessions } from "@/api/controllerTherapySessions/getTherapySessions"
 import {
   clientGenderLabels,
@@ -62,16 +69,23 @@ export function courseCard(
     detail.status !== "archived" &&
     !detail.resumeTransition &&
     (!!selection.version || !!selection.handoff)
-  const transition = courseTransitionOffer(
-    ctx,
-    selection,
-    "_id" in detail ? { ...detail, name: requestName(detail.name) } : detail
-  )
+  const transition =
+    "_id" in detail && detail.management
+      ? undefined
+      : courseTransitionOffer(
+          ctx,
+          selection,
+          "_id" in detail
+            ? { ...detail, name: requestName(detail.name) }
+            : detail
+        )
   if ("_id" in detail) {
     const roles = ctx.session.user?.roles ?? []
     const psychologist = detail.psychologist?.user
     const psychologistTelegram =
-      selection.scope === SUBMENU_TYPES.ALL_THERAPY_REQUESTS
+      selection.scope === SUBMENU_TYPES.ALL_THERAPY_REQUESTS &&
+      !detail.handoffSelection &&
+      !detail.management
         ? psychologist?.contacts?.find(
             (contact) => contact.network === SocialNetworks.Telegram
           )?.username
@@ -114,11 +128,34 @@ export function courseCard(
         ]
           .filter(Boolean)
           .join(" · "),
+      "Дата назначения": exactDate(detail.assignedAt)
+        ? getLocalDateString(detail.assignedAt) +
+          " в " +
+          getLocalTimeString(detail.assignedAt)
+        : undefined,
+      "Ожидаю ответа клиента": exactDate(detail.waitingForClientAt)
+        ? getLocalDateString(detail.waitingForClientAt) +
+          " в " +
+          getLocalTimeString(detail.waitingForClientAt)
+        : undefined,
       "Заявка принята": detail.accepted ? "да" : "нет",
     }
     contactsText = selection.handoff
       ? contacts.map(handoffContactText).filter(Boolean).join("\n")
       : getTextOfContactsData(detail.contacts?.slice(0, 8) ?? [])
+    const decision = selection.management
+      ? {
+          context: "general" as const,
+          expectedAssignmentRevision: selection.assignmentRevision!,
+          expectedCourseVersion: selection.version!,
+          expectedOwner: selection.ownerId,
+        }
+      : assignmentSelection(
+          detail,
+          selection.scope === SUBMENU_TYPES.ALL_THERAPY_REQUESTS
+            ? "general"
+            : "personal"
+        )
     const props = [
       {
         _id: detail._id,
@@ -134,8 +171,16 @@ export function courseCard(
         ...(detail.caseCode === undefined && {
           expectedVersion: detail.expectedVersion,
         }),
+        ...(decision && { assignmentSelection: decision }),
+        ...(detail.acceptanceContinuation && {
+          acceptanceContinuation: detail.acceptanceContinuation,
+        }),
+        ...(detail.assignmentRevision !== undefined && {
+          assignmentRevision: detail.assignmentRevision,
+        }),
         ...(detail.acceptancePending && { acceptancePending: true }),
         ...(selection.handoff && { handoffSelection: selection.handoff }),
+        ...(selection.management && { management: selection.management }),
       },
     ]
     if (selection.scope === SUBMENU_TYPES.PSYCHOLOGIST_THERAPY_REQUESTS) {
@@ -146,9 +191,10 @@ export function courseCard(
         detail.status === "pending" &&
         !detail.accepted &&
         selection.ownerId &&
-        ((current && !detail.acceptancePending) ||
+        ((current && !!decision && !detail.acceptancePending) ||
           (detail.caseCode === "ACCEPTANCE_PENDING" &&
-            detail.allowedActions.includes("continueAcceptance")))
+            detail.allowedActions.includes("continueAcceptance") &&
+            isAcceptanceContinuation(detail.acceptanceContinuation)))
       ) {
         items.push(
           action(
@@ -160,17 +206,30 @@ export function courseCard(
           )
         )
       }
-      if (current && detail.status === "pending" && !detail.acceptancePending) {
+      if (
+        current &&
+        decision &&
+        detail.status === "pending" &&
+        !detail.acceptancePending
+      ) {
+        if (detail.canMarkWaiting && !detail.waitingForClientAt)
+          items.push(
+            action(
+              "Ожидаю ответа клиента",
+              CONVERSATION.THERAPY_REQUEST_WAITING,
+              props
+            )
+          )
         items.push(
           action(
-            "Отклонить заявку" + requestDate,
+            "Вернуть администратору" + requestDate,
             CONVERSATION.THERAPY_REQUEST_REJECT,
             props
           )
         )
         items.push(
           action(
-            "Перенаправить заявку",
+            "Передать другому психологу",
             CONVERSATION.THERAPY_REQUEST_TRANSFER,
             props
           )
@@ -178,18 +237,55 @@ export function courseCard(
       }
     } else if (
       current &&
+      selection.management &&
+      detail.management &&
+      decision &&
+      detail.status === "pending" &&
+      !detail.accepted &&
+      !detail.acceptancePending
+    ) {
+      const actions = [
+        [
+          "transfer",
+          "Передать другому психологу",
+          CONVERSATION.THERAPY_REQUEST_TRANSFER,
+        ],
+        ["edit", "Редактировать заявку", CONVERSATION.THERAPY_REQUEST_EDIT],
+        ["close", "Закрыть до принятия", CONVERSATION.THERAPY_REQUEST_CLOSE],
+        [
+          "delete",
+          "Удалить заявку" +
+            (Number.isFinite(Date.parse(detail.createdAt))
+              ? " от " + getLocalDateString(detail.createdAt)
+              : ""),
+          CONVERSATION.THERAPY_REQUEST_DELETE,
+        ],
+      ] as const
+      for (const [command, label, conversation] of actions) {
+        if (
+          selection.management.actions.includes(command) &&
+          detail.management.actions.includes(command) &&
+          canManageRequest(ctx, command)
+        )
+          items.push(action(label, conversation, props))
+      }
+    } else if (
+      current &&
+      !selection.management &&
+      !detail.management &&
       // A fresh read-only detail overrides a previously actionable selection.
       detail.allowedActions.length > 0 &&
       detail.status === "pending" &&
       !detail.acceptancePending
     ) {
-      items.push(
-        action(
-          "Перенаправить заявку",
-          CONVERSATION.THERAPY_REQUEST_TRANSFER,
-          props
+      if (decision)
+        items.push(
+          action(
+            "Передать другому психологу",
+            CONVERSATION.THERAPY_REQUEST_TRANSFER,
+            props
+          )
         )
-      )
       items.push(
         action("Редактировать заявку", CONVERSATION.THERAPY_REQUEST_EDIT, props)
       )
@@ -270,7 +366,14 @@ export function courseCard(
     detail.caseCode === undefined
       ? detail.archive?.comment || undefined
       : undefined
-  const archive = getTextOfData("", { ...archiveFields, Комментарий: comment })
+  const archive = getTextOfData("", {
+    ...archiveFields,
+    Причина:
+      detail.caseCode === undefined && detail.archive?.reason
+        ? systemArchiveReasonText[detail.archive.reason]
+        : undefined,
+    Комментарий: comment,
+  })
   const notice =
     detail.caseCode !== undefined
       ? detail.caseCode === "ACCEPTANCE_PENDING"
@@ -331,6 +434,9 @@ export function courseHistory(detail: ClientDetail | RequestDetail) {
           text: getTextOfData("", {
             Действие: action,
             Дата: date || undefined,
+            Причина: event.reason
+              ? systemArchiveReasonText[event.reason]
+              : undefined,
             Комментарий: event.comment || undefined,
           }),
           retainedContent: event.comment

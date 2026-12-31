@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto"
+import { linkedRestoreReceipt } from "@/api/common/courseResponse"
+import { ROLES } from "@/common/enums/roles"
 import { getTextOfData } from "@/common/utils/getTextOfData"
 import { safeCourseExternal } from "@/api/common/courseOutcome"
 import { getClientDetail } from "@/api/controllerPsychologists/clientEntry"
@@ -78,6 +81,9 @@ export function courseTransitionOffer(
     command: {
       action,
       expectedVersion: hint?.expectedVersion ?? detail.expectedVersion,
+      ...(action === "restore" && "_id" in detail && detail.linkedRestore
+        ? { targetOwner: detail.linkedRestore.targetOwner }
+        : {}),
     },
     resume: Boolean(hint),
     label:
@@ -253,6 +259,8 @@ async function confirmTransition(
   initial: MyContext,
   offer: TransitionOffer
 ): Promise<DialogResult> {
+  if (offer.command.action === "restore" && "targetOwner" in offer.command)
+    return confirmLinkedRestore(conversation, initial, offer)
   let ctx = initial
   const { selection } = offer
   const target = targetFor(selection)
@@ -463,6 +471,160 @@ async function confirmTransition(
           ? denied
           : stale
       )
+      return { ctx }
+    }
+  }
+}
+
+async function confirmLinkedRestore(
+  conversation: Conversation<MyContext>,
+  initial: MyContext,
+  offer: TransitionOffer
+): Promise<DialogResult> {
+  if (offer.command.action !== "restore" || !("targetOwner" in offer.command))
+    return { ctx: initial }
+  const operationId = await conversation.external(() => randomUUID())
+  const command = { ...offer.command, operationId }
+  const revision = offer.selection.assignmentRevision
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision)) {
+    await initial.reply(stale)
+    return { ctx: initial }
+  }
+  const resultRevision = revision + (command.targetOwner ? 1 : 0)
+  const target = targetFor(offer.selection)
+  const actor = initial.session.user?._id
+  const authorize = (ctx: MyContext) =>
+    ctx.chat?.type === "private" &&
+    !!ctx.session.token &&
+    ctx.session.user?._id === actor &&
+    ctx.session.user?.roles.includes(ROLES.ADMIN) === true &&
+    ctx.chat.id === initial.chat?.id &&
+    ctx.from?.id === initial.from?.id
+  let ctx = initial
+  const read = (current: MyContext) =>
+    readCurrentCourse(conversation, current, offer.selection, (detail) => {
+      if (!("_id" in detail) || detail._id !== offer.selection.id)
+        return { kind: "changed" } as const
+      if (detail.caseCode !== undefined) {
+        // A reserved cross-record restore can temporarily expose a restricted
+        // card. Only an explicitly repeated, already submitted operation may
+        // resolve it; its original version, target and operation id stay intact.
+        const owner = idOrNull(detail.psychologist?._id)
+        return detail.caseCode === "REQUEST_LINK_INVALID" &&
+          typeof revision === "number" &&
+          ((detail.status === "archived" &&
+            owner === offer.selection.ownerId &&
+            detail.assignmentRevision === revision) ||
+            (detail.status === "pending" &&
+              owner === idOrNull(command.targetOwner) &&
+              detail.assignmentRevision ===
+                revision + (command.targetOwner ? 1 : 0)))
+          ? ({ kind: "unresolved" } as const)
+          : ({ kind: "changed" } as const)
+      }
+      if (detail.restoreReceipt) {
+        try {
+          const receipt = linkedRestoreReceipt(
+            detail.restoreReceipt,
+            target,
+            command
+          )
+          if (
+            receipt.assignmentRevision !== resultRevision ||
+            detail.status !== receipt.status ||
+            detail.expectedVersion !== receipt.expectedVersion ||
+            detail.assignmentRevision !== receipt.assignmentRevision ||
+            detail.psychologistId !== receipt.psychologistId ||
+            detail.clientEntryId !== null
+          )
+            return { kind: "changed" } as const
+          return { kind: "done", receipt } as const
+        } catch {
+          return { kind: "changed" } as const
+        }
+      }
+      return detail.status === "archived" &&
+        detail.expectedVersion === command.expectedVersion &&
+        detail.allowedActions.includes("restore") &&
+        detail.linkedRestore?.expectedVersion === command.expectedVersion &&
+        detail.linkedRestore.targetOwner === command.targetOwner
+        ? ({ kind: "offered" } as const)
+        : ({ kind: "changed" } as const)
+    })
+  if (!authorize(ctx)) return { ctx }
+  const initialRead = await read(ctx)
+  if (initialRead.kind !== "success" || initialRead.value.kind !== "offered") {
+    await ctx.reply(stale)
+    return { ctx }
+  }
+  const destination = command.targetOwner
+    ? "Заявка вернётся прежнему психологу. Начнётся новый срок назначения."
+    : "Заявка вернётся без назначенного психолога."
+  const answer = await coursePrompt(
+    conversation,
+    ctx,
+    "Восстановить заявку «" + offer.name + "»?\n" + destination,
+    [{ label: "Подтвердить", action: "confirmTransition" }],
+    { authorize }
+  )
+  ctx = answer.ctx
+  if (answer.action !== "confirmTransition")
+    return { ctx, action: answer.action }
+  if (!authorize(ctx)) return { ctx }
+  const checked = await read(ctx)
+  if (checked.kind !== "success" || checked.value.kind !== "offered") {
+    await ctx.reply(stale)
+    return { ctx }
+  }
+  for (;;) {
+    const outcome = await safeCourseExternal(
+      conversation,
+      "write",
+      async () => {
+        const receipt = await transitionCourse(ctx, target, command)
+        if (
+          !("assignmentRevision" in receipt) ||
+          receipt.assignmentRevision !== resultRevision
+        )
+          throw new Error("Unexpected restored assignment revision")
+        return receipt
+      }
+    )
+    if (outcome.kind === "success") {
+      const receipt = outcome.value
+      await ctx.reply("Заявка восстановлена.")
+      return { ctx, receipt }
+    }
+    if (outcome.kind !== "unknownOutcome" && outcome.kind !== "pending") {
+      await reportCourseWriteFailure(ctx, outcome, stale)
+      return { ctx }
+    }
+    const state = await read(ctx)
+    if (state.kind === "success" && state.value.kind === "done") {
+      await ctx.reply("Заявка восстановлена.")
+      return { ctx, receipt: state.value.receipt }
+    }
+    const mayRepeat =
+      state.kind === "success" &&
+      (state.value.kind === "offered" ||
+        (outcome.kind === "unknownOutcome" &&
+          state.value.kind === "unresolved"))
+    const confirmation = await coursePrompt(
+      conversation,
+      ctx,
+      pendingText + " " + (mayRepeat ? destination : stale),
+      mayRepeat ? [repeat] : [],
+      { authorize }
+    )
+    ctx = confirmation.ctx
+    if (!mayRepeat || confirmation.action !== "repeat" || !authorize(ctx))
+      return { ctx, action: confirmation.action }
+    const current = await read(ctx)
+    if (
+      current.kind !== "success" ||
+      (current.value.kind !== "offered" && current.value.kind !== "unresolved")
+    ) {
+      await ctx.reply(stale)
       return { ctx }
     }
   }

@@ -58,6 +58,13 @@ const menuItemsList: Array<
     props: [{ accepted: true }],
   },
   {
+    key: MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ATTENTION,
+    name: "Требуют внимания",
+    submenu: SUBMENU_TYPES.ALL_THERAPY_REQUESTS,
+    props: [{ attention: true }],
+    options: { columns: 1, withSearch: true },
+  },
+  {
     key: MENU_ITEM_TYPES.ALL_THERAPY_REQUESTS_ARCHIVE,
     name: "Архив",
     submenu: SUBMENU_TYPES.ALL_THERAPY_REQUESTS,
