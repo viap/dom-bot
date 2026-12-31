@@ -416,6 +416,8 @@ it("a failed durable save preserves the receipt and a repeated claim cannot rese
 
 it("a durable report fences a repeated claim after restart even if due returns it", async () => {
   const reports = store()
+  let sends = 0
+  let results = 0
   await reports.save({
     _id: claim.claimId,
     requestId: candidate.requestId,
@@ -427,16 +429,23 @@ it("a durable report fences a repeated claim after restart even if due returns i
     reports,
     isCurrent: async () => true,
     now: () => Date.parse(expiresAt) - 1,
-    send: (() => {
-      throw new Error("must not send")
+    send: (async () => {
+      sends++
+      return { message_id: 81 }
     }) as never,
-    emit: async <T>(event: string): Promise<T> =>
-      (event.endsWith("/due")
-        ? { capability: reminderCapability, candidates: [candidate] }
-        : event.endsWith("/claim")
-        ? claim
-        : true) as T,
+    emit: async <T>(event: string): Promise<T> => {
+      if (event.endsWith("/result")) results++
+      return (
+        event.endsWith("/due")
+          ? { capability: reminderCapability, candidates: [candidate] }
+          : event.endsWith("/claim")
+          ? claim
+          : true
+      ) as T
+    },
   })
   await poll.run([session], () => true)
+  assert.equal(sends, 0)
+  assert.equal(results, 1)
   assert.equal(reports.rows.size, 0)
 })

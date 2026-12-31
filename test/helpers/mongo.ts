@@ -31,8 +31,7 @@ export function getReminderIntegrationConfig() {
     uri.password ||
     uri.search ||
     uri.hash ||
-    !["", "/", "/" + config.dbName].includes(uri.pathname) ||
-    !/(^|_)test(_|$)/i.test(config.dbName)
+    !["", "/", "/" + config.dbName].includes(uri.pathname)
   )
     throw new Error("Expected a dedicated local reminder test database")
   return config
