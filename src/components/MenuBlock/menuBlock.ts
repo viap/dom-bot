@@ -569,6 +569,9 @@ export default class MenuBlock {
             status: detail.status,
             version: detail.expectedVersion,
             assignmentRevision: detail.assignmentRevision,
+            ...(link.route === "m" && detail.management
+              ? { management: detail.management }
+              : {}),
             ...(link.route === "p" && detail.handoffSelection
               ? { handoff: detail.handoffSelection }
               : {}),

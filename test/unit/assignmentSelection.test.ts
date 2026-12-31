@@ -1,3 +1,4 @@
+import { manageTherapyRequest } from "@/api/controllerTherapyRequests/manageTherapyRequest"
 import assert from "node:assert/strict"
 import { it } from "node:test"
 import {
@@ -5,7 +6,11 @@ import {
   exactDate,
   requireAssignmentSelection,
 } from "@/api/controllerTherapyRequests/assignmentSelection"
-import { courseDetail, linkedRestoreReceipt } from "@/api/common/courseResponse"
+import {
+  courseDetail,
+  courseRows,
+  linkedRestoreReceipt,
+} from "@/api/common/courseResponse"
 import { acceptTherapyRequest } from "@/api/controllerTherapyRequests/acceptTherapyRequest"
 import { mutateLinkedTherapyRequest } from "@/api/controllerTherapyRequests/linkedTherapyRequest"
 import { ROLES } from "@/common/enums/roles"
@@ -212,4 +217,87 @@ it("restore acknowledgements bind operation, input, owner, status and both revis
         command
       )
     )
+})
+
+it("validates management separately from personal handoff and preserves null owners and cleared text", async (t) => {
+  const previous = process.env.API_URL
+  process.env.API_URL = "http://management.test"
+  t.after(() => {
+    if (previous === undefined) delete process.env.API_URL
+    else process.env.API_URL = previous
+  })
+  const row = {
+    ...makeTherapyRequest({ _id: requestId, psychologist: null, descr: "" }),
+    status: "pending" as const,
+    accepted: false,
+    psychologistId: null,
+    therapyRequestId: requestId,
+    clientEntryId: null,
+    transitionedAt: null,
+    expectedVersion: version,
+    assignmentRevision: null,
+    allowedActions: [],
+    management: {
+      handoffRevision: 3,
+      actions: ["edit", "delete"] as ("edit" | "delete")[],
+    },
+    assignmentSelection: {
+      ...original,
+      context: "general" as const,
+      expectedOwner: null,
+      expectedAssignmentRevision: null,
+    },
+  }
+  assert.equal(courseDetail(structuredClone(row), { requestId }).descr, "")
+  assert.equal(courseRows([structuredClone(row)])[0].psychologist, null)
+  for (const invalid of [
+    { management: { handoffRevision: -1, actions: ["edit"] } },
+    { management: { handoffRevision: 3, actions: ["accept"] } },
+    { management: { handoffRevision: 3, actions: ["edit", "edit"] } },
+    { handoffSelection: { owner: ownerId, revision: 3 } },
+    { assignmentRevision: undefined },
+    { expectedVersion: undefined },
+    { psychologist: undefined },
+    { acceptancePending: true },
+  ]) {
+    assert.throws(() => courseRows([{ ...row, ...invalid }]))
+    assert.throws(() =>
+      courseDetail({ ...row, ...invalid } as never, { requestId })
+    )
+  }
+  assert.throws(() =>
+    courseDetail({ ...row, psychologistId: ownerId }, { requestId })
+  )
+  const mock = withMockedApiClient(() => ({ status: 200, data: true }))
+  t.after(mock.restore)
+  await manageTherapyRequest(context([ROLES.EDITOR]), row, {
+    action: "edit",
+    descr: "",
+  })
+  assert.deepEqual(mock.calls[0].data, {
+    action: "edit",
+    context: "general",
+    expectedOwner: null,
+    expectedAssignmentRevision: null,
+    expectedCourseVersion: version,
+    handoffRevision: 3,
+    descr: "",
+  })
+  assert.ok(
+    mock.calls[0].url?.endsWith(`/therapy-requests/${requestId}/manage`)
+  )
+  await assert.rejects(
+    manageTherapyRequest(context([ROLES.EDITOR]), row, { action: "delete" })
+  )
+  await assert.rejects(
+    manageTherapyRequest(context(), row, { action: "edit", name: "Other" })
+  )
+  await assert.rejects(
+    manageTherapyRequest(
+      context([ROLES.ADMIN]),
+      { ...row, assignmentSelection: original },
+      { action: "edit", name: "Other" }
+    )
+  )
+  assert.equal(mock.calls.length, 1)
 })

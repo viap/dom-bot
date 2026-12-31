@@ -1,4 +1,5 @@
 import { systemArchiveReasonText } from "@/api/common/courseResponse"
+import { canManageRequest } from "@/api/controllerTherapyRequests/manageTherapyRequest"
 import {
   assignmentSelection,
   exactDate,
@@ -68,17 +69,23 @@ export function courseCard(
     detail.status !== "archived" &&
     !detail.resumeTransition &&
     (!!selection.version || !!selection.handoff)
-  const transition = courseTransitionOffer(
-    ctx,
-    selection,
-    "_id" in detail ? { ...detail, name: requestName(detail.name) } : detail
-  )
+  const transition =
+    "_id" in detail && detail.management
+      ? undefined
+      : courseTransitionOffer(
+          ctx,
+          selection,
+          "_id" in detail
+            ? { ...detail, name: requestName(detail.name) }
+            : detail
+        )
   if ("_id" in detail) {
     const roles = ctx.session.user?.roles ?? []
     const psychologist = detail.psychologist?.user
     const psychologistTelegram =
       selection.scope === SUBMENU_TYPES.ALL_THERAPY_REQUESTS &&
-      !detail.handoffSelection
+      !detail.handoffSelection &&
+      !detail.management
         ? psychologist?.contacts?.find(
             (contact) => contact.network === SocialNetworks.Telegram
           )?.username
@@ -136,12 +143,19 @@ export function courseCard(
     contactsText = selection.handoff
       ? contacts.map(handoffContactText).filter(Boolean).join("\n")
       : getTextOfContactsData(detail.contacts?.slice(0, 8) ?? [])
-    const decision = assignmentSelection(
-      detail,
-      selection.scope === SUBMENU_TYPES.ALL_THERAPY_REQUESTS
-        ? "general"
-        : "personal"
-    )
+    const decision = selection.management
+      ? {
+          context: "general" as const,
+          expectedAssignmentRevision: selection.assignmentRevision!,
+          expectedCourseVersion: selection.version!,
+          expectedOwner: selection.ownerId,
+        }
+      : assignmentSelection(
+          detail,
+          selection.scope === SUBMENU_TYPES.ALL_THERAPY_REQUESTS
+            ? "general"
+            : "personal"
+        )
     const props = [
       {
         _id: detail._id,
@@ -166,6 +180,7 @@ export function courseCard(
         }),
         ...(detail.acceptancePending && { acceptancePending: true }),
         ...(selection.handoff && { handoffSelection: selection.handoff }),
+        ...(selection.management && { management: selection.management }),
       },
     ]
     if (selection.scope === SUBMENU_TYPES.PSYCHOLOGIST_THERAPY_REQUESTS) {
@@ -222,6 +237,42 @@ export function courseCard(
       }
     } else if (
       current &&
+      selection.management &&
+      detail.management &&
+      decision &&
+      detail.status === "pending" &&
+      !detail.accepted &&
+      !detail.acceptancePending
+    ) {
+      const actions = [
+        [
+          "transfer",
+          "Передать другому психологу",
+          CONVERSATION.THERAPY_REQUEST_TRANSFER,
+        ],
+        ["edit", "Редактировать заявку", CONVERSATION.THERAPY_REQUEST_EDIT],
+        ["close", "Закрыть до принятия", CONVERSATION.THERAPY_REQUEST_CLOSE],
+        [
+          "delete",
+          "Удалить заявку" +
+            (Number.isFinite(Date.parse(detail.createdAt))
+              ? " от " + getLocalDateString(detail.createdAt)
+              : ""),
+          CONVERSATION.THERAPY_REQUEST_DELETE,
+        ],
+      ] as const
+      for (const [command, label, conversation] of actions) {
+        if (
+          selection.management.actions.includes(command) &&
+          detail.management.actions.includes(command) &&
+          canManageRequest(ctx, command)
+        )
+          items.push(action(label, conversation, props))
+      }
+    } else if (
+      current &&
+      !selection.management &&
+      !detail.management &&
       // A fresh read-only detail overrides a previously actionable selection.
       detail.allowedActions.length > 0 &&
       detail.status === "pending" &&

@@ -7,6 +7,7 @@ import { createDomBot } from "@/createDomBot"
 import { CURRENCIES } from "@/common/enums/currencies"
 import { ROLES } from "@/common/enums/roles"
 import type { SessionData } from "@/common/types/sessionData"
+import type { RequestManagement } from "@/common/dto/therapyRequest.dto"
 import { getLocalDateString } from "@/common/utils/getLocalDateString"
 import { getLocalTimeString } from "@/common/utils/getLocalTimeString"
 import { parseRuDate } from "@/common/utils/parseRuDate"
@@ -3404,3 +3405,282 @@ for (const [linked, confirmed] of [
       )
     else assert.doesNotMatch(h.messages(), /Заявка принята\./)
   })
+
+describe("linked general management D7", { timeout: 10000 }, () => {
+  const generalPath = "/therapy-requests"
+  const managePath = `${generalPath}/${requestId}/manage`
+  const linked = (assigned = true) => ({
+    ...request(requestId, "pending", assigned),
+    name: "Изменённое имя",
+    descr: "Изменённый запрос",
+    assignmentRevision: 7,
+    assignedAt: assigned ? instant : null,
+    allowedActions: [],
+    management: {
+      handoffRevision: 3,
+      actions: ["transfer", "edit", "close", "delete"],
+    } as RequestManagement | undefined,
+  })
+  const common = (owner: string | null = ownerId) => ({
+    context: "general",
+    expectedAssignmentRevision: 7,
+    expectedCourseVersion: version,
+    expectedOwner: owner,
+    handoffRevision: 3,
+  })
+  const read = (path: string, row: ReturnType<typeof linked>) => {
+    if (path.endsWith("/attention"))
+      return {
+        ...ok([structuredClone(row)]),
+        headers: { "x-total-count": "1" },
+      }
+    if (path === generalPath) return ok([structuredClone(row)])
+    if (path === "/psychologists")
+      return ok([
+        makePsychologist({
+          _id: otherOwner,
+          user: makeUser({ name: "Другой психолог" }),
+        }),
+      ])
+    assert.ok(
+      path === `${generalPath}/${requestId}` ||
+        path === `${generalPath}/reminders/${requestId}`
+    )
+    return ok(structuredClone(row))
+  }
+  const open = async (
+    h: ReturnType<typeof harness>,
+    queue = "Новые заявки"
+  ) => {
+    await h.send("/menu", "Заявки", queue)
+    await h.click("row0")
+  }
+
+  for (const role of [ROLES.ADMIN, ROLES.EDITOR]) {
+    for (const queue of ["Новые заявки", "Требуют внимания", "m"]) {
+      it(`${role} opens management from ${queue}, with server permissions`, async (t) => {
+        const row = linked()
+        const h = harness(
+          t,
+          (config, path) => {
+            if (path.includes("/reminders/"))
+              assert.deepEqual(config.params, {
+                route: "m",
+                assignmentRevision: 7,
+              })
+            return read(path, row)
+          },
+          [role]
+        )
+        if (queue === "m") {
+          await h.send("/menu")
+          await h.clickReminder("m", requestId, 7)
+        } else await open(h, queue)
+        assert.match(h.screen().text, /Изменённое имя/)
+        assert.match(h.screen().text, /Изменённый запрос/)
+        assert.deepEqual(
+          h.screen().items.map(({ text }) => text),
+          [
+            "Передать другому психологу",
+            "Редактировать заявку",
+            "Закрыть до принятия",
+            ...(role === ROLES.ADMIN ? ["Удалить заявку от 02.12.2026"] : []),
+          ]
+        )
+        assert.equal(h.writes().length, 0)
+      })
+    }
+  }
+
+  for (const action of ["transfer", "edit", "close", "delete"] as const) {
+    it(`dispatches ${action} once with original versions and latest token`, async (t) => {
+      const row = linked(false)
+      const h = harness(
+        t,
+        (config, path) => {
+          if (config.method !== "get") {
+            assert.equal(path, managePath)
+            assert.equal(config.method, "post")
+            return ok(true)
+          }
+          return read(path, row)
+        },
+        [action === "delete" ? ROLES.ADMIN : ROLES.EDITOR]
+      )
+      await open(h)
+      if (action === "transfer")
+        await h.send("Передать другому психологу", "Другой психолог")
+      if (action === "edit")
+        await h.send("Редактировать заявку", "запрос >", "Новый текст")
+      if (action === "close" || action === "delete") {
+        await h.send(
+          action === "close"
+            ? "Закрыть до принятия"
+            : "Удалить заявку от 02.12.2026"
+        )
+        if (action === "close") await h.send("Причина закрытия")
+        assert.equal(h.writes().length, 0)
+        assert.match(
+          h.screen().text,
+          /Исходное обращение с сайта и его история сохранятся/
+        )
+        await h.click("confirm")
+      }
+      const writes = h.writes()
+      assert.equal(writes.length, 1)
+      assert.deepEqual(writes[0].data, {
+        ...common(null),
+        action,
+        ...(action === "transfer" ? { psychologist: otherOwner } : {}),
+        ...(action === "edit" ? { name: row.name, descr: "Новый текст" } : {}),
+        ...(action === "close" ? { comment: "Причина закрытия" } : {}),
+      })
+      const submissionRead = h
+        .calls()
+        .filter(
+          (call) => call.method === "get" && call.url?.endsWith(`/${requestId}`)
+        )
+        .at(-1)!
+      assert.equal(
+        (writes[0].headers as { Authorization: string }).Authorization,
+        (submissionRead.headers as { Authorization: string }).Authorization
+      )
+      assert.notEqual(
+        (writes[0].headers as { Authorization: string }).Authorization,
+        "Bearer BEARER_FOR_4"
+      )
+      assert.match(h.screen().text, /Новые заявки/)
+      await h.send("Подтвердить")
+      assert.equal(h.writes().length, 1)
+    })
+  }
+
+  for (const action of ["close", "delete"] as const) {
+    it(`cancels ${action} without a write`, async (t) => {
+      const row = linked()
+      const h = harness(t, (_config, path) => read(path, row), [ROLES.ADMIN])
+      await open(h)
+      await h.send(
+        action === "close"
+          ? "Закрыть до принятия"
+          : "Удалить заявку от 02.12.2026"
+      )
+      if (action === "close") await h.send("Комментарий")
+      await h.click("back")
+      assert.equal(h.writes().length, 0)
+      assert.match(h.screen().text, /Изменённое имя/)
+    })
+  }
+
+  for (const phase of ["opening", "submission"]) {
+    for (const change of [
+      "version",
+      "assignment",
+      "handoff",
+      "owner",
+      "permission",
+      "missing",
+    ]) {
+      it(`rejects changed ${change} at ${phase}`, async (t) => {
+        const row = linked()
+        const h = harness(t, (_config, path) => read(path, row), [ROLES.EDITOR])
+        if (phase === "opening") await h.send("/menu", "Заявки", "Новые заявки")
+        else {
+          await open(h)
+          await h.send("Редактировать заявку", "запрос >")
+        }
+        if (change === "version") row.expectedVersion = altVersion
+        if (change === "assignment") row.assignmentRevision++
+        if (change === "handoff") row.management!.handoffRevision++
+        if (change === "owner") {
+          row.psychologist = null
+          row.psychologistId = null
+        }
+        if (change === "permission") row.management!.actions = []
+        if (change === "missing") delete row.management
+        if (phase === "opening") await h.click("row0")
+        else await h.send("Не отправлять")
+        assert.equal(h.writes().length, 0)
+        assert.ok(
+          !h.screen().items.some(({ text }) => text === "Редактировать заявку")
+        )
+      })
+    }
+  }
+
+  it("rechecks close and delete after confirmation", async (t) => {
+    const row = linked()
+    const h = harness(t, (_config, path) => read(path, row), [ROLES.ADMIN])
+    await open(h)
+    await h.send("Удалить заявку от 02.12.2026")
+    row.management!.actions = ["close"]
+    await h.click("confirm")
+    assert.equal(h.writes().length, 0)
+    await h.click("row0")
+    await h.send("Закрыть до принятия", "Комментарий")
+    row.management!.handoffRevision++
+    await h.click("confirm")
+    assert.equal(h.writes().length, 0)
+  })
+
+  for (const result of [
+    false,
+    "true",
+    { status: "archived" },
+    "transport",
+    "unauthorized",
+  ] as const) {
+    it(`does not confirm or retry management outcome ${JSON.stringify(
+      result
+    )}`, async (t) => {
+      const row = linked()
+      const h = harness(
+        t,
+        (config, path) => {
+          if (config.method === "post") {
+            if (result === "transport")
+              throw new AxiosError("lost", "ECONNRESET", config)
+            if (result === "unauthorized") return rejectHttp(config, 401, {})
+            return ok(
+              typeof result === "string" ? JSON.stringify(result) : result
+            )
+          }
+          return read(path, row)
+        },
+        [ROLES.ADMIN]
+      )
+      await open(h)
+      await h.send("Удалить заявку от 02.12.2026")
+      await h.click("confirm")
+      assert.equal(h.writes().length, 1)
+      assert.doesNotMatch(h.messages(), /Заявка удалена\./)
+      assert.match(h.messages(), /не подтверждён|ограничен/)
+      await h.send("Подтвердить", "/menu")
+      assert.equal(h.writes().length, 1)
+    })
+  }
+
+  it("keeps cleared description, old read-only cards and role-loss recovery safe", async (t) => {
+    const row = linked(false)
+    row.descr = ""
+    const h = harness(t, (_config, path) => read(path, row), [ROLES.ADMIN])
+    await open(h)
+    assert.doesNotMatch(h.screen().text, /Изменённый запрос|Need help/)
+    await h.send("Редактировать заявку", "запрос >")
+    h.actor.roles = [ROLES.ACCOUNTANT]
+    await h.send("Не сохранять")
+    assert.equal(h.writes().length, 0)
+    h.actor.roles = [ROLES.ADMIN]
+    delete row.management
+    await open(h)
+    assert.ok(
+      !h
+        .screen()
+        .items.some(({ text }) =>
+          /Передать|Редактировать|Удалить|Закрыть/.test(text)
+        )
+    )
+    await h.send("Удалить заявку от 02.12.2026", "Подтвердить")
+    assert.equal(h.writes().length, 0)
+  })
+})

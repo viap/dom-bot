@@ -12,6 +12,40 @@ import type {
   LinkedRestoreReceipt,
   TransitionCommand,
 } from "@/common/dto/course.dto"
+import type { RequestManagement } from "@/common/dto/therapyRequest.dto"
+
+export function isRequestManagement(
+  value: unknown
+): value is RequestManagement {
+  if (!value || typeof value !== "object") return false
+  const management = value as RequestManagement
+  return (
+    Number.isSafeInteger(management.handoffRevision) &&
+    management.handoffRevision > 0 &&
+    Array.isArray(management.actions) &&
+    management.actions.every((action) =>
+      ["transfer", "edit", "close", "delete"].includes(action)
+    ) &&
+    new Set(management.actions).size === management.actions.length
+  )
+}
+
+function validManagedRequest(row: Record<string, unknown>): boolean {
+  if (row.management === undefined) return true
+  const owner = row.psychologist as { _id?: unknown } | null | undefined
+  return (
+    isRequestManagement(row.management) &&
+    row.handoffSelection === undefined &&
+    row.caseCode === undefined &&
+    row.status === "pending" &&
+    row.accepted === false &&
+    !row.acceptancePending &&
+    row.resumeTransition === undefined &&
+    isCourseVersion(row.expectedVersion) &&
+    isAssignmentRevision(row.assignmentRevision) &&
+    (owner === null || (!!owner && isCourseId(owner._id)))
+  )
+}
 
 export function isCourseId(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{24}$/i.test(value)
@@ -115,6 +149,15 @@ function omitPrivateCourseFields(value: unknown): void {
 
 export function courseRows<T>(value: T[]): T[] {
   if (!Array.isArray(value)) return invalidResponse()
+  if (
+    value.some(
+      (row) =>
+        row &&
+        typeof row === "object" &&
+        !validManagedRequest(row as Record<string, unknown>)
+    )
+  )
+    return invalidResponse()
   omitPrivateCourseFields(value)
   return value
 }
@@ -158,6 +201,14 @@ export function courseDetail<T extends ClientDetail | RequestDetail>(
   }
   if ("_id" in detail) {
     if (
+      !validManagedRequest(detail) ||
+      (detail.management !== undefined &&
+        (!("psychologistId" in detail) ||
+          (detail.psychologist === null
+            ? detail.psychologistId !== null
+            : !sameId(detail.psychologistId, detail.psychologist!._id)) ||
+          typeof detail.name !== "string" ||
+          (detail.descr !== undefined && typeof detail.descr !== "string"))) ||
       (detail.assignmentRevision !== undefined &&
         !isAssignmentRevision(detail.assignmentRevision)) ||
       [detail.assignedAt, detail.waitingForClientAt].some(
