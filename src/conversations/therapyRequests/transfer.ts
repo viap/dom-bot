@@ -1,3 +1,5 @@
+import { requireAssignmentSelection } from "@/api/controllerTherapyRequests/assignmentSelection"
+import { manageTherapyRequest } from "@/api/controllerTherapyRequests/manageTherapyRequest"
 import { safeCourseExternal } from "@/api/common/courseOutcome"
 import {
   reportCourseWriteFailure,
@@ -27,6 +29,8 @@ const therapyRequestTransfer: BotConversation = {
       conversation: Conversation<MyContext>,
       ctx: MyContext
     ): Promise<ConversationResult | undefined> => {
+      if (therapyRequest.management && (!guard || !(await guard(ctx))))
+        return { ctx, stepsBack: 2 }
       const psychologists = await safeExternal(conversation, () =>
         getAllPsychologists(ctx)
       )
@@ -65,16 +69,27 @@ const therapyRequestTransfer: BotConversation = {
         conversation,
         "write",
         async () =>
-          therapyRequest.handoffSelection
+          therapyRequest.management
+            ? manageTherapyRequest(current, therapyRequest, {
+                action: "transfer",
+                psychologist: target,
+              })
+            : therapyRequest.handoffSelection
             ? mutateLinkedTherapyRequest(
                 current,
                 therapyRequest._id,
                 therapyRequest.handoffSelection,
-                { action: "redirect", target }
+                { action: "redirect", target },
+                therapyRequest.assignmentSelection
               )
             : Boolean(
                 await updateTherapyRequest(current, therapyRequest._id, {
                   psychologist: target,
+                  ...requireAssignmentSelection(
+                    current,
+                    therapyRequest.assignmentSelection,
+                    "transfer"
+                  ),
                 })
               )
       )

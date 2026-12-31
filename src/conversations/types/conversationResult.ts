@@ -1,8 +1,13 @@
 import { MENU_ITEM_TYPES } from "@/components/MenuBlock/enums/menuItemTypes"
-import { MenuBlockItemsProps } from "@/components/MenuBlock/types/menuBlockItemsProps"
+import {
+  MenuBlockItemsProps,
+  PartialMenuBlockItemsProps,
+} from "@/components/MenuBlock/types/menuBlockItemsProps"
 import type { MyContext } from "@/common/types/myContext"
 
 export type ConversationResult = {
+  screen?: PartialMenuBlockItemsProps
+  screenParent?: MENU_ITEM_TYPES
   closeMenu?: boolean
   ctx?: MyContext
   stepsBack?: number

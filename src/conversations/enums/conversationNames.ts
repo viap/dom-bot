@@ -17,7 +17,9 @@ export enum CONVERSATION_NAMES {
   THERAPY_REQUEST_ADD = "therapy-request_add",
   THERAPY_REQUEST_EDIT = "therapy-request_edit",
   THERAPY_REQUEST_DELETE = "therapy-request_delete",
+  THERAPY_REQUEST_CLOSE = "therapy-request_close",
   THERAPY_REQUEST_ACCEPT = "therapy-request_accept",
+  THERAPY_REQUEST_WAITING = "therapy-request_waiting",
   THERAPY_REQUEST_REJECT = "therapy-request_reject",
   THERAPY_REQUEST_TRANSFER = "therapy-request_transfer",
   //THERAPY_SESSIONS

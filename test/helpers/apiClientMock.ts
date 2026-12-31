@@ -13,7 +13,13 @@ export type ApiClientCall = {
 export function withMockedApiClient(
   handler: (
     config: InternalAxiosRequestConfig
-  ) => Pick<AxiosResponse, "status" | "data"> | Promise<Pick<AxiosResponse, "status" | "data">>
+  ) =>
+    | (Pick<AxiosResponse, "status" | "data"> &
+        Partial<Pick<AxiosResponse, "headers">>)
+    | Promise<
+        Pick<AxiosResponse, "status" | "data"> &
+          Partial<Pick<AxiosResponse, "headers">>
+      >
 ) {
   const calls: Array<ApiClientCall> = []
   const originalAdapter = apiClient.defaults.adapter
@@ -23,9 +29,7 @@ export function withMockedApiClient(
       method: config.method,
       url: config.url,
       data:
-        typeof config.data === "string"
-          ? JSON.parse(config.data)
-          : config.data,
+        typeof config.data === "string" ? JSON.parse(config.data) : config.data,
       params: config.params,
       headers: config.headers,
       timeout: config.timeout,
@@ -35,7 +39,7 @@ export function withMockedApiClient(
     return {
       status: response.status,
       statusText: String(response.status),
-      headers: {},
+      headers: response.headers ?? {},
       config,
       data: response.data,
     }

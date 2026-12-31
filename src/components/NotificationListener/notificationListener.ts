@@ -1,3 +1,10 @@
+import {
+  createClaimedSender,
+  TherapyReminderPoll,
+  reminderCapability,
+  type ReminderReportStore,
+} from "@/components/NotificationListener/therapyReminders"
+import type { Transformer } from "grammy"
 import { getSafeErrorDetails } from "@/common/utils/getSafeErrorDetails"
 import { NotificationDto } from "@/common/dto/notification.dto"
 import { TokenPayloadDto } from "@/common/dto/tokenPayload.dto"
@@ -62,6 +69,8 @@ export default class NotificationListener {
   private static cycleAssignmentSessions: AssignmentSession[] = []
   private static assignmentPoll?: ApplicationAssignmentPoll
   private static assignmentsSupported = false
+  private static reminderPoll?: TherapyReminderPoll
+  private static remindersSupported = false
   private static diagnostics = {
     cycles: 0,
     notifications: 0,
@@ -80,6 +89,8 @@ export default class NotificationListener {
       pollingDelay?: number
       socketFactory?: SocketFactory
       assignmentReports?: AssignmentReportStore
+      reminderReports?: ReminderReportStore
+      claimedTelegramTransport?: Transformer
     }
   ) {
     if (NotificationListener.isStarted) {
@@ -96,16 +107,26 @@ export default class NotificationListener {
 
     NotificationListener.bot = bot
     NotificationListener.sessions = sessions
+    const claimedSend = createClaimedSender(
+      bot.token,
+      params?.claimedTelegramTransport
+    )
     if (params?.assignmentReports) {
       // The general Bot API retries network failures. A claimed send must be attempted once.
-      const assignmentApi = new Api(bot.token, { timeoutSeconds: 20 })
       NotificationListener.assignmentPoll = new ApplicationAssignmentPoll({
         emit: NotificationListener.emitWithAck,
-        send: assignmentApi.sendMessage.bind(assignmentApi),
+        send: claimedSend,
         reports: params.assignmentReports,
         isCurrent: NotificationListener.currentAssignmentSession,
       })
     }
+    if (params?.reminderReports)
+      NotificationListener.reminderPoll = new TherapyReminderPoll({
+        emit: NotificationListener.emitWithAck,
+        send: claimedSend,
+        reports: params.reminderReports,
+        isCurrent: NotificationListener.currentAssignmentSession,
+      })
     NotificationListener.pollingDelay = NotificationListener.getPollingDelay(
       params?.pollingDelay
     )
@@ -159,7 +180,9 @@ export default class NotificationListener {
     delete NotificationListener.pollingOwner
     delete NotificationListener.pendingPollGeneration
     delete NotificationListener.assignmentPoll
+    delete NotificationListener.reminderPoll
     NotificationListener.assignmentsSupported = false
+    NotificationListener.remindersSupported = false
     NotificationListener.clearPollingTimeout()
 
     const socket = NotificationListener.socket
@@ -351,6 +374,21 @@ export default class NotificationListener {
             )
         )
       }
+      if (
+        NotificationListener.remindersSupported &&
+        NotificationListener.reminderPoll &&
+        NotificationListener.shouldPoll(lifecycleGeneration, connectGeneration)
+      ) {
+        await NotificationListener.reminderPoll.run(
+          NotificationListener.cycleAssignmentSessions,
+          () =>
+            NotificationListener.remindersSupported &&
+            NotificationListener.shouldPoll(
+              lifecycleGeneration,
+              connectGeneration
+            )
+        )
+      }
     } catch (error) {
       if (
         NotificationListener.ownsPollingCycle(
@@ -500,7 +538,8 @@ export default class NotificationListener {
           if (
             userId &&
             NotificationListener.isPolling &&
-            NotificationListener.assignmentsSupported
+            (NotificationListener.assignmentsSupported ||
+              NotificationListener.remindersSupported)
           ) {
             NotificationListener.cycleAssignmentSessions.push({
               userId,
@@ -735,6 +774,9 @@ export default class NotificationListener {
     NotificationListener.assignmentsSupported =
       Array.isArray(payload?.capabilities) &&
       payload.capabilities.includes(assignmentCapability)
+    NotificationListener.remindersSupported =
+      Array.isArray(payload?.capabilities) &&
+      payload.capabilities.includes(reminderCapability)
     console.log("Notifications: inited")
   }
 
@@ -780,6 +822,7 @@ export default class NotificationListener {
 
     NotificationListener.isConnected = false
     NotificationListener.assignmentsSupported = false
+    NotificationListener.remindersSupported = false
     NotificationListener.connectGeneration += 1
     NotificationListener.isPolling = false
     delete NotificationListener.pollingOwner

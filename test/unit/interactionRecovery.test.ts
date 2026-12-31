@@ -61,7 +61,12 @@ function makeBot(
     authMiddleware,
     conversationVersion: version,
     applicationReplyMiddleware: createApplicationMessageReplyMiddleware({
-      listThreads: async () => ({ enabled: true, threads: [], page: 0, hasMore: false }),
+      listThreads: async () => ({
+        enabled: true,
+        threads: [],
+        page: 0,
+        hasMore: false,
+      }),
     }),
   })
 }
@@ -125,6 +130,7 @@ describe("interaction recovery with persisted conversations", () => {
             })
             assert.equal(recovered.awaitingPasswordMenuReset, undefined)
             assert.equal(recovered.passwordInvitation, undefined)
+            assert.equal(api.calls.length, count)
             await send("Заявки")
             const messages = telegram.byMethod("sendMessage")
             assert.equal(messages.length, 3)
@@ -133,7 +139,12 @@ describe("interaction recovery with persisted conversations", () => {
               /Новые заявки/
             )
             assert.equal(telegram.byMethod("deleteMessage").length, 0)
-            assert.equal(api.calls.length, count)
+            assert.deepEqual(
+              api.calls
+                .slice(count)
+                .map(({ method, url }) => [method, new URL(url!).pathname]),
+              [["get", "/therapy-requests/queues/attention"]]
+            )
             assert.equal(storage.read("101/201")!.passwordInvitation, undefined)
           }
         }
@@ -154,7 +165,10 @@ describe("interaction recovery with persisted conversations", () => {
     await second.handleUpdate(messageUpdate("old form answer", { updateId: 2 }))
 
     const messages = telegram.byMethod("sendMessage")
-    assert.equal(messages[0].payload.text, BOT_TEXTS.RECOVERY_RELEASE_INTERRUPTED)
+    assert.equal(
+      messages[0].payload.text,
+      BOT_TEXTS.RECOVERY_RELEASE_INTERRUPTED
+    )
     assert.equal(messages.length, 2)
     assert.notEqual(messages[1].payload.text, BOT_TEXTS.DEFAULT)
 
@@ -178,7 +192,9 @@ describe("interaction recovery with persisted conversations", () => {
     assert.equal(
       telegram
         .byMethod("sendMessage")
-        .some((call) => String(call.payload.text).includes("Психологический центр")),
+        .some((call) =>
+          String(call.payload.text).includes("Психологический центр")
+        ),
       true
     )
     assert.equal(
@@ -301,7 +317,9 @@ describe("interaction recovery with persisted conversations", () => {
     const failing = makeBot(storage, 2, auth)
     installTelegramApiRecorder(failing, {
       fail: (call) =>
-        call.method === "sendMessage" ? new Error("Telegram unavailable") : undefined,
+        call.method === "sendMessage"
+          ? new Error("Telegram unavailable")
+          : undefined,
     })
     await failing.handleUpdate(messageUpdate("answer", { updateId: 2 }))
     assert.ok(storage.read("101/201")?.interactionState?.pendingRecovery)
@@ -504,8 +522,9 @@ describe("interaction recovery with persisted conversations", () => {
     assert.equal(
       telegram
         .byMethod("sendMessage")
-        .filter((call) => call.payload.text === BOT_TEXTS.RECOVERY_ACCESS_INTERRUPTED)
-        .length,
+        .filter(
+          (call) => call.payload.text === BOT_TEXTS.RECOVERY_ACCESS_INTERRUPTED
+        ).length,
       1
     )
   })
@@ -577,10 +596,9 @@ describe("interaction recovery with persisted conversations", () => {
 
   it("shows a safe psychologist section when the profile is missing", async () => {
     const storage = new CloningSessionStorage<SessionData>()
-    const auth = currentIdentityAuth(
-      () => [ROLES.USER, ROLES.PSYCHOLOGIST],
-      { missingPsychologist: true }
-    )
+    const auth = currentIdentityAuth(() => [ROLES.USER, ROLES.PSYCHOLOGIST], {
+      missingPsychologist: true,
+    })
     const bot = makeBot(storage, 1, auth)
     const telegram = installTelegramApiRecorder(bot)
 
@@ -591,8 +609,7 @@ describe("interaction recovery with persisted conversations", () => {
       telegram
         .byMethod("sendMessage")
         .some(
-          (call) =>
-            call.payload.text === BOT_TEXTS.PSYCHOLOGIST_PROFILE_MISSING
+          (call) => call.payload.text === BOT_TEXTS.PSYCHOLOGIST_PROFILE_MISSING
         ),
       true
     )

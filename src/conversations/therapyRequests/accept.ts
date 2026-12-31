@@ -1,6 +1,17 @@
+import {
+  isAcceptanceContinuation,
+  requireAssignmentSelection,
+} from "@/api/controllerTherapyRequests/assignmentSelection"
+import { showAcceptedRequest } from "@/conversations/therapyRequests/accepted"
+import type {
+  AssignmentSelection,
+  AcceptanceContinuation,
+  HandoffSelection,
+} from "@/common/dto/therapyRequest.dto"
 import { distinctCourseLabels } from "@/common/utils/courseSelectionLabel"
 import type { Conversation } from "@grammyjs/conversations"
 import { safeCourseExternal } from "@/api/common/courseOutcome"
+import { getPsychologistTherapyRequests } from "@/api/controllerTherapyRequests/getPsychologistTherapyRequests"
 import { getPsychologistClients } from "@/api/controllerPsychologists/getPsychologistClients"
 import { isCourseId } from "@/api/common/courseResponse"
 import { acceptTherapyRequest } from "@/api/controllerTherapyRequests/acceptTherapyRequest"
@@ -10,10 +21,8 @@ import {
   mutateLinkedTherapyRequest,
 } from "@/api/controllerTherapyRequests/linkedTherapyRequest"
 import type { AcceptChoice, RequestRow } from "@/common/dto/course.dto"
-import type { HandoffSelection } from "@/common/dto/therapyRequest.dto"
 import type { MyContext } from "@/common/types/myContext"
 import {
-  busyScreen,
   courseMenuResult,
   type CourseSubmitGuard,
   coursePrompt,
@@ -33,7 +42,8 @@ async function readState(
   ctx: MyContext,
   id: string,
   displayedVersion?: string,
-  handoff?: HandoffSelection
+  handoff?: HandoffSelection,
+  selection?: AssignmentSelection
 ): Promise<RequestState> {
   const result = await safeCourseExternal(
     conversation,
@@ -47,7 +57,10 @@ async function readState(
         (detail.caseCode === undefined
           ? detail.psychologistId
           : detail.psychologist?._id)
-      if (!owner || owner !== ctx.session.psychologist?._id)
+      if (
+        !owner ||
+        owner.toLowerCase() !== ctx.session.psychologist?._id.toLowerCase()
+      )
         return "unavailable"
       if (
         detail.caseCode === "ACCEPTANCE_PENDING" &&
@@ -62,7 +75,11 @@ async function readState(
       )
         return "changed"
       if (detail.accepted && detail.status === "accepted") return "accepted"
-      return detail.status === "pending" &&
+      return (!selection ||
+        (detail.assignmentRevision === selection.expectedAssignmentRevision &&
+          detail.expectedVersion === selection.expectedCourseVersion &&
+          owner === selection.expectedOwner)) &&
+        detail.status === "pending" &&
         detail.accepted === false &&
         !detail.acceptancePending &&
         (!displayedVersion || displayedVersion === detail.expectedVersion)
@@ -97,7 +114,8 @@ async function selectChoice(
   entries: string[],
   expectedVersion: string,
   displayedVersion?: string,
-  handoff?: HandoffSelection
+  handoff?: HandoffSelection,
+  assignment?: AssignmentSelection
 ) {
   const roster = await safeCourseExternal(conversation, "read", async () => {
     const eligible = new Set(entries.map((id) => id.toLowerCase()))
@@ -153,7 +171,8 @@ async function selectChoice(
       ctx,
       requestId,
       displayedVersion,
-      handoff
+      handoff,
+      assignment
     )
     if (state !== "open") {
       await ctx.reply(stateText(state))
@@ -183,7 +202,8 @@ async function selectChoice(
           ctx,
           requestId,
           displayedVersion,
-          handoff
+          handoff,
+          assignment
         )) === "open"
       )
         return { ctx, choice }
@@ -193,6 +213,73 @@ async function selectChoice(
     return { ctx, action: confirmation.action }
   }
 }
+
+async function readContinuation(
+  conversation: Conversation<MyContext>,
+  ctx: MyContext,
+  row: RequestRow
+) {
+  const result = await safeCourseExternal(conversation, "read", async () => {
+    const detail = row.handoffSelection
+      ? await getLinkedTherapyRequest(ctx, row._id, row.handoffSelection)
+      : await getTherapyRequest(ctx, row._id)
+    const continuation = detail.acceptanceContinuation
+    return detail.caseCode === "ACCEPTANCE_PENDING" &&
+      detail.acceptancePending &&
+      detail.allowedActions.includes("continueAcceptance") &&
+      isAcceptanceContinuation(continuation) &&
+      continuation.owner.toLowerCase() ===
+        ctx.session.psychologist?._id.toLowerCase()
+      ? continuation
+      : null
+  })
+  return result.kind === "success" ? result.value : null
+}
+
+async function observedAccepted(
+  conversation: Conversation<MyContext>,
+  ctx: MyContext,
+  row: RequestRow,
+  input: { owner: string; revision: number | null }
+) {
+  const result = await safeCourseExternal(conversation, "read", async () => {
+    let detail
+    if (row.handoffSelection) {
+      const fresh = (
+        await getPsychologistTherapyRequests(ctx, { accepted: true })
+      ).find((item) => item._id.toLowerCase() === row._id.toLowerCase())
+      const handoff = fresh?.handoffSelection
+      if (
+        !handoff ||
+        handoff.owner.toLowerCase() !== input.owner.toLowerCase() ||
+        handoff.revision !== row.handoffSelection.revision + 1
+      )
+        return false
+      detail = await getLinkedTherapyRequest(ctx, row._id, handoff)
+    } else detail = await getTherapyRequest(ctx, row._id)
+    return (
+      detail.caseCode === undefined &&
+      detail.status === "accepted" &&
+      detail.accepted &&
+      !detail.acceptancePending &&
+      detail.assignmentRevision === input.revision &&
+      detail.psychologistId?.toLowerCase() === input.owner.toLowerCase() &&
+      !!detail.clientEntryId
+    )
+  })
+  return result.kind === "success" && result.value
+}
+
+const sameContinuation = (
+  a: AcceptanceContinuation | null | undefined,
+  b: AcceptanceContinuation | null | undefined
+) =>
+  !!a &&
+  !!b &&
+  a.operationId === b.operationId &&
+  a.owner === b.owner &&
+  a.assignmentRevision === b.assignmentRevision &&
+  a.inputVersion === b.inputVersion
 
 async function accept(
   conversation: Conversation<MyContext>,
@@ -205,65 +292,118 @@ async function accept(
     await ctx.reply(unavailable)
     return
   }
+  const actor = ctx.session.user?._id
+  const owner = ctx.session.psychologist?._id
+  const chat = ctx.chat?.id
+  const from = ctx.from?.id
+  const authorized = () =>
+    isPersonalCourseActor(ctx) &&
+    ctx.session.user?._id === actor &&
+    ctx.session.psychologist?._id === owner &&
+    ctx.chat?.id === chat &&
+    ctx.from?.id === from
   if (guard && !(await guard(ctx))) return { ctx, stepsBack: 2 }
   const handoff = row.handoffSelection
-  const read = (current: MyContext) =>
-    readState(conversation, current, id, undefined, handoff)
-  const requestLabel = "Заявка «" + row.name.slice(0, 160) + "»."
+  const selection = row.assignmentSelection
+  const read = () => readState(conversation, ctx, id, undefined, handoff)
   const initial = await readState(
     conversation,
     ctx,
     id,
     row.expectedVersion,
-    handoff
+    handoff,
+    selection
   )
-  let continuing = initial === "pending"
-  if (continuing) {
+  let continuation: AcceptanceContinuation | undefined
+  if (initial === "pending") {
+    const offered = await readContinuation(conversation, ctx, row)
+    if (!sameContinuation(offered, row.acceptanceContinuation)) {
+      await ctx.reply(stateText("changed"))
+      return { ctx }
+    }
     const answer = await coursePrompt(
       conversation,
       ctx,
-      requestLabel + "\n" + stateText("pending"),
+      "Принятие заявки не завершено. Продолжить эту операцию?",
       [resume]
     )
-    if (answer.action !== "resume")
-      return courseMenuResult(answer.ctx, answer.action)
     ctx = answer.ctx
-  } else if (initial !== "open" || row.acceptancePending) {
-    await ctx.reply(stateText(initial === "open" ? "changed" : initial))
-    return
-  } else if (handoff) {
-    const answer = await coursePrompt(conversation, ctx, "Принять заявку?", [
-      { label: "Принять заявку", action: "confirm" },
-    ])
-    if (answer.action !== "confirm")
-      return courseMenuResult(answer.ctx, answer.action)
-    ctx = answer.ctx
-    if (guard && !(await guard(ctx))) return { ctx, stepsBack: 2 }
+    if (answer.action !== "resume") return courseMenuResult(ctx, answer.action)
+    if (
+      !sameContinuation(offered, await readContinuation(conversation, ctx, row))
+    ) {
+      await ctx.reply(stateText("changed"))
+      return { ctx }
+    }
+    continuation = offered ?? undefined
+  } else {
+    if (initial !== "open" || row.acceptancePending || !selection) {
+      await ctx.reply(stateText("changed"))
+      return { ctx }
+    }
+    requireAssignmentSelection(ctx, selection, "accept")
+    if (handoff) {
+      const answer = await coursePrompt(conversation, ctx, "Принять заявку?", [
+        { label: "Принять заявку", action: "confirm" },
+      ])
+      ctx = answer.ctx
+      if (answer.action !== "confirm")
+        return courseMenuResult(ctx, answer.action)
+    }
+    if (
+      (guard && !(await guard(ctx))) ||
+      (await readState(
+        conversation,
+        ctx,
+        id,
+        row.expectedVersion,
+        handoff,
+        selection
+      )) !== "open"
+    )
+      return { ctx, stepsBack: 2 }
   }
 
   let choice: AcceptChoice | undefined
+  let repeatConfirmed = false
   for (;;) {
-    if (continuing && (await read(ctx)) !== "pending") {
+    if (!authorized()) return { ctx }
+    if (
+      continuation &&
+      !repeatConfirmed &&
+      !sameContinuation(
+        continuation,
+        await readContinuation(conversation, ctx, row)
+      )
+    ) {
       await ctx.reply(stateText("changed"))
-      return
+      return { ctx }
     }
     const result = await safeCourseExternal(conversation, "write", () =>
       handoff
-        ? mutateLinkedTherapyRequest(ctx, id, handoff, {
-            action: "accept",
-            choice,
-          })
-        : acceptTherapyRequest(ctx, id, choice)
+        ? mutateLinkedTherapyRequest(
+            ctx,
+            id,
+            handoff,
+            { action: "accept", ...(continuation ? {} : { choice }) },
+            continuation ? undefined : selection,
+            continuation
+          )
+        : acceptTherapyRequest(
+            ctx,
+            id,
+            continuation ? undefined : choice,
+            continuation ? undefined : selection,
+            continuation
+          )
     )
-    if (result.kind === "success" && result.value === true) {
-      await ctx.reply("Заявка принята.")
-      return { ctx, stepsBack: 2 }
-    }
+    if (result.kind === "success" && result.value === true)
+      return showAcceptedRequest(conversation, ctx, id, !!handoff)
     if (
       result.kind === "conflict" &&
       result.code === "CHOICE_REQUIRED" &&
       !choice &&
-      !continuing
+      !continuation
     ) {
       const selected = await selectChoice(
         conversation,
@@ -273,7 +413,8 @@ async function accept(
         result.clientEntryIds,
         result.expectedVersion,
         row.expectedVersion,
-        handoff
+        handoff,
+        selection
       )
       if (!selected) return { ctx }
       if (!selected.choice)
@@ -282,65 +423,107 @@ async function accept(
       choice = selected.choice
       continue
     }
-    if (result.kind === "pending" && result.code === "OPENING_BUSY") {
-      const current = await busyScreen(
-        conversation,
-        ctx,
-        result.read,
-        async (c) => stateText(await read(c)),
-        { requestId: id }
-      )
-      if (current.action !== "resume")
-        return courseMenuResult(current.ctx, current.action)
-      ctx = current.ctx
-      continuing = true
-      continue
-    }
     if (
       result.kind === "unauthorized" ||
       result.kind === "forbidden" ||
       result.kind === "notFound"
     ) {
       await ctx.reply(unavailable)
-      return
+      return { ctx }
     }
-    const state = await read(ctx)
     if (result.kind === "unknownOutcome" || result.kind === "pending") {
-      const repeatChoice =
-        state === "open" && choice && result.kind === "unknownOutcome"
-      if (state === "pending" || repeatChoice) {
-        const answer = await coursePrompt(
-          conversation,
-          ctx,
-          requestLabel + "\n" + pendingText + " " + stateText(state),
-          [
-            state === "pending"
-              ? resume
-              : {
-                  label: "Повторить тот же выбор",
-                  action: "repeat",
-                },
-          ]
+      // A read establishes a continuation offer, never permission to POST it.
+      // The user confirms this exact operation, then it is checked again.
+      const pending = await readContinuation(conversation, ctx, row)
+      const sameInput =
+        pending &&
+        (continuation
+          ? sameContinuation(pending, continuation)
+          : selection &&
+            pending.inputVersion === selection.expectedCourseVersion &&
+            pending.assignmentRevision ===
+              selection.expectedAssignmentRevision &&
+            pending.owner.toLowerCase() ===
+              selection.expectedOwner?.toLowerCase())
+      const ownBusy =
+        result.kind !== "pending" ||
+        result.code !== "OPENING_BUSY" ||
+        (result.read?.requestId.toLowerCase() === id.toLowerCase() &&
+          !result.read.action)
+      const offered = sameInput && ownBusy ? pending : null
+      const currentState = await read()
+      const input = continuation
+        ? {
+            owner: continuation.owner,
+            revision: continuation.assignmentRevision,
+          }
+        : selection?.expectedOwner
+        ? {
+            owner: selection.expectedOwner,
+            revision: selection.expectedAssignmentRevision,
+          }
+        : undefined
+      const accepted =
+        result.kind === "unknownOutcome" &&
+        input &&
+        (await observedAccepted(conversation, ctx, row, input))
+      const state = accepted ? "accepted" : currentState
+      const repeatOriginal =
+        result.kind === "unknownOutcome" &&
+        !!input &&
+        (accepted || (!continuation && currentState === "open"))
+      const answer = await coursePrompt(
+        conversation,
+        ctx,
+        pendingText + " " + stateText(state) + " " + operatorText,
+        offered
+          ? [resume]
+          : repeatOriginal
+          ? [{ label: "Повторить тот же выбор", action: "repeat" }]
+          : []
+      )
+      ctx = answer.ctx
+      if (
+        answer.action === "resume" &&
+        offered &&
+        sameContinuation(
+          offered,
+          await readContinuation(conversation, ctx, row)
         )
-        if (answer.action !== "resume" && answer.action !== "repeat")
-          return courseMenuResult(answer.ctx, answer.action)
-        continuing = answer.action === "resume"
-        ctx = answer.ctx
+      ) {
+        continuation = offered
+        repeatConfirmed = false
         continue
       }
-      await ctx.reply(pendingText + " " + stateText(state) + " " + operatorText)
-    } else {
-      const reason =
-        result.kind === "conflict" && result.code === "CHOICE_CONFLICT"
-          ? "По заявке уже принято другое решение."
-          : result.kind === "conflict" && result.code === "ACTIVE_COURSE"
-          ? "У этого клиента уже открыт курс."
-          : result.kind === "conflict" &&
-            (result.code === "CHOICE_STALE" || result.code === "VERSION_STALE")
-          ? "Выбор устарел. Откройте заявку заново."
-          : "Действие не подтверждено. Откройте заявку заново."
-      await ctx.reply(reason + " " + stateText(state))
+      if (answer.action === "repeat" && repeatOriginal) {
+        const unchanged = accepted
+          ? await observedAccepted(conversation, ctx, row, input)
+          : !continuation &&
+            (await readState(
+              conversation,
+              ctx,
+              id,
+              row.expectedVersion,
+              handoff,
+              selection
+            )) === "open"
+        if (!unchanged) {
+          await ctx.reply(stateText("changed"))
+          return { ctx }
+        }
+        repeatConfirmed = true
+        continue
+      }
+      return courseMenuResult(ctx, answer.action)
     }
+    const state = await read()
+    const reason =
+      result.kind === "conflict" && result.code === "CHOICE_CONFLICT"
+        ? "По заявке уже принято другое решение."
+        : result.kind === "conflict" && result.code === "ACTIVE_COURSE"
+        ? "У этого клиента уже открыт курс."
+        : "Действие не подтверждено. Откройте заявку заново."
+    await ctx.reply(reason + " " + stateText(state))
     return { ctx }
   }
 }

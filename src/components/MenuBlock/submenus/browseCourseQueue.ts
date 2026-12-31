@@ -163,6 +163,7 @@ export async function loadCourseMenu(
     contentLink,
   } = current.value
 
+  const actorId = ctx.session.user?._id
   const cardItems = items.map((item): PartialMenuBlockItemsProps => {
     if (item.submenu === SUBMENU_TYPES.PSYCHOLOGIST_CLIENT_THERAPY_SESSIONS)
       return {
@@ -173,6 +174,10 @@ export async function loadCourseMenu(
         props: [selection],
       }
     const guard = async (latest: MyContext) => {
+      if (selection.management && latest.session.user?._id !== actorId) {
+        await latest.reply("Доступ к карточке ограничен.")
+        return false
+      }
       const reread = await readSelectedCourse(
         conversation,
         latest,

@@ -14,7 +14,6 @@ import { acceptTherapyRequest } from "@/api/controllerTherapyRequests/acceptTher
 import { readOpeningBusy } from "@/api/controllerTherapyRequests/readOpeningBusy"
 import { addTherapySession } from "@/api/controllerTherapySessions/addTherapySession"
 import { getTherapySession } from "@/api/controllerTherapySessions/getTherapySessions"
-import { makeFakeConversation } from "../helpers/fakeConversation"
 import {
   requestId,
   entryId,
@@ -36,8 +35,12 @@ import { createNotification } from "@/api/controllerNotifications/createNotifica
 import { getAllTherapyRequests } from "@/api/controllerTherapyRequests/getAllTherapyRequests"
 import { NOTIFICATION_TYPES } from "@/common/enums/notificationTypes"
 import { ROLES } from "@/common/enums/roles"
-import { makeContext } from "../helpers/fakeConversation"
-import { makeTherapyRequest, makeUser } from "../helpers/fixtures"
+import { makeContext, makeFakeConversation } from "../helpers/fakeConversation"
+import {
+  makePsychologist,
+  makeTherapyRequest,
+  makeUser,
+} from "../helpers/fixtures"
 import { withMockedApiClient } from "../helpers/apiClientMock"
 import { DEFAULT_GET_TIMEOUT_MS } from "@/api/common/getRequest"
 
@@ -314,7 +317,7 @@ describe("course HTTP contract", () => {
     assert.doesNotMatch(JSON.stringify(rows), /PRIVATE|history|lastTransition/)
   })
 
-  it("sends original choices, keyed manual forms and the bodyless legacy accept", async (t) => {
+  it("sends original assignment and course choices; rejects a bodyless bot accept", async (t) => {
     let response: unknown = true
     const mock = withMockedApiClient(() => ({ status: 201, data: response }))
     t.after(mock.restore)
@@ -324,15 +327,39 @@ describe("course HTTP contract", () => {
       clientEntryId: entryId,
     } as const
     const separate = { mode: "separate", expectedVersion: version } as const
+    const selection = {
+      expectedAssignmentRevision: null,
+      expectedCourseVersion: version,
+      expectedOwner: ownerId,
+      context: "personal",
+    } as const
+    ctx.session.user = makeUser({ roles: [ROLES.PSYCHOLOGIST] })
+    ctx.session.psychologist = makePsychologist({ _id: ownerId })
+    await assert.rejects(acceptTherapyRequest(ctx, requestId))
     const form = { name: "Synthetic", operationId }
-    assert.equal(await acceptTherapyRequest(ctx, requestId), true)
-    assert.equal(await acceptTherapyRequest(ctx, requestId, attach), true)
-    assert.equal(await acceptTherapyRequest(ctx, requestId, separate), true)
+    assert.equal(
+      await acceptTherapyRequest(ctx, requestId, undefined, selection),
+      true
+    )
+    assert.equal(
+      await acceptTherapyRequest(ctx, requestId, attach, selection),
+      true
+    )
+    assert.equal(
+      await acceptTherapyRequest(ctx, requestId, separate, selection),
+      true
+    )
     assert.equal(await addNewClient(ctx, form), true)
     assert.equal(await addNewClient(ctx, form), true)
     assert.deepEqual(
       mock.calls.map((c) => c.data),
-      [undefined, attach, separate, form, form]
+      [
+        selection,
+        { ...attach, ...selection },
+        { ...separate, ...selection },
+        form,
+        form,
+      ]
     )
     assert.deepEqual(
       mock.calls.map((c) => c.url?.slice(root.length)),
@@ -352,7 +379,7 @@ describe("course HTTP contract", () => {
     response = { ok: true }
     assert.deepEqual(
       await safeCourseExternal(conversation, "write", () =>
-        acceptTherapyRequest(ctx, requestId)
+        acceptTherapyRequest(ctx, requestId, undefined, selection)
       ),
       { kind: "unknownOutcome", reason: "unexpectedResponse" }
     )
@@ -491,7 +518,17 @@ describe("course HTTP contract", () => {
     const mock = withMockedApiClient(() => ({ status: 200, data }))
     t.after(mock.restore)
     assert.deepEqual(await getTherapyRequest(ctx, requestId), base)
-    data = { ...base, history: [{ comment: "PRIVATE_COMMENT" }] }
+    data = {
+      ...base,
+      history: [
+        {
+          action: "archive",
+          at: instant,
+          by: userId,
+          comment: "PRIVATE_COMMENT",
+        },
+      ],
+    }
     assert.deepEqual(
       await safeCourseExternal(conversation, "read", () =>
         getTherapyRequest(ctx, requestId)
@@ -611,7 +648,14 @@ describe("course HTTP contract", () => {
       expectedVersion: version,
       transitionedAt: instant,
       allowedActions: ["restore"],
-      history: [{ comment: "PRIVATE_COMMENT" }],
+      history: [
+        {
+          action: "archive",
+          at: instant,
+          by: userId,
+          comment: "PRIVATE_COMMENT",
+        },
+      ],
     }
     const original = "8".repeat(64)
     let data: unknown = {

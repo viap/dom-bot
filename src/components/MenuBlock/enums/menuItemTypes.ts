@@ -10,6 +10,7 @@ export enum MENU_ITEM_TYPES {
   ALL_THERAPY_REQUESTS = "allTherapyRequests",
   ALL_THERAPY_REQUESTS_NEW = "allTherapyRequestsNew",
   ALL_THERAPY_REQUESTS_ACCEPTED = "allTherapyRequestsAccepted",
+  ALL_THERAPY_REQUESTS_ATTENTION = "allTherapyRequestsAttention",
   ALL_THERAPY_REQUESTS_ARCHIVE = "allTherapyRequestsArchive",
 
   CLIENTS = "clients",

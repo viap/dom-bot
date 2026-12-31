@@ -1,3 +1,4 @@
+import type { ReminderLink } from "@/common/dto/therapyRequest.dto"
 import { PsychologistDto } from "@/common/dto/psychologist.dto"
 import { UserDto } from "@/common/dto/user.dto"
 import { MENU_ITEM_TYPES } from "@/components/MenuBlock/enums/menuItemTypes"
@@ -5,6 +6,7 @@ import { QuizGivenAnswers } from "@/components/Quiz/types/quizGivenAnswers"
 import mongoose from "mongoose"
 
 export type DeepLink =
+  | { reminder: ReminderLink }
   | { goTo: MENU_ITEM_TYPES }
   | { requestCard: { requestId: string; revision: number } }
 

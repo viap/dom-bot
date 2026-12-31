@@ -1,3 +1,5 @@
+import therapyRequestWaiting from "@/conversations/therapyRequests/waiting"
+import therapyRequestClose from "@/conversations/therapyRequests/close"
 import { MyContext } from "@/common/types/myContext"
 import { createConversation } from "@grammyjs/conversations"
 import { MiddlewareFn } from "grammy"
@@ -62,8 +64,10 @@ export const BotConversations = {
       therapyRequestAdd,
       therapyRequestAccept,
       therapyRequestDelete,
+      therapyRequestClose,
       therapyRequestEdit,
       therapyRequestReject,
+      therapyRequestWaiting,
       therapyRequestTransfer,
 
       therapySessionAdd,

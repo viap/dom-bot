@@ -76,33 +76,59 @@ afterEach(() => {
 })
 
 describe("NotificationListener message delivery", () => {
-  it("MSG-03/04: completes an authorized service send after trash, including plain fallback, but refuses a new claim", async t => {
+  it("MSG-03/04: completes an authorized service send after trash, including plain fallback, but refuses a new claim", async (t) => {
     t.mock.method(console, "error", () => undefined)
     const internals = NotificationListener as unknown as {
-      getNotificationRecipient: () => Promise<{ userId: string; chatId: string } | undefined>
+      getNotificationRecipient: () => Promise<
+        { userId: string; chatId: string } | undefined
+      >
       sendNotificationOfReceipt: () => Promise<boolean>
     }
     let hidden = false
     let claims = 0
     const sends: unknown[] = []
-    t.mock.method(internals, "getNotificationRecipient", async (_notice: unknown, skipped: Set<string>) =>
-      skipped.size ? undefined : { userId: "synthetic-user", chatId: "123" })
+    t.mock.method(
+      internals,
+      "getNotificationRecipient",
+      async (_notice: unknown, skipped: Set<string>) =>
+        skipped.size ? undefined : { userId: "synthetic-user", chatId: "123" }
+    )
     t.mock.method(internals, "sendNotificationOfReceipt", async () => {
       claims++
       if (hidden) return false
       hidden = true // The receipt won; trash completes before Telegram starts.
       return true
     })
-    listener.bot = { api: { sendMessage: async (_chat: string, _text: string, options?: unknown) => {
-      assert.equal(hidden, true)
-      sends.push(options)
-      if (sends.length === 1) throw new Error("Synthetic entity rejection")
-      return { message_id: 700 }
-    } } }
+    listener.bot = {
+      api: {
+        sendMessage: async (
+          _chat: string,
+          _text: string,
+          options?: unknown
+        ) => {
+          assert.equal(hidden, true)
+          sends.push(options)
+          if (sends.length === 1) throw new Error("Synthetic entity rejection")
+          return { message_id: 700 }
+        },
+      },
+    }
     const notice = () => ({
-      _id: "synthetic-notice", type: "message", message: "Synthetic application",
-      messageEntities: [{ type: "text_link", offset: 0, length: 9, url: "https://example.test/application" }],
-      roles: [], recipients: [], received: [], eligibleUserIds: ["synthetic-user"],
+      _id: "synthetic-notice",
+      type: "message",
+      message: "Synthetic application",
+      messageEntities: [
+        {
+          type: "text_link",
+          offset: 0,
+          length: 9,
+          url: "https://example.test/application",
+        },
+      ],
+      roles: [],
+      recipients: [],
+      received: [],
+      eligibleUserIds: ["synthetic-user"],
     })
     const first = notice()
     await listener.makeEffect(first)
@@ -1370,3 +1396,49 @@ async function flushPromises() {
   await Promise.resolve()
   await Promise.resolve()
 }
+
+it("negotiates reminders independently and preserves primary delivery when a reminder backlog is unsupported", async (t) => {
+  const generations = preparePollingState()
+  const target = NotificationListener as unknown as {
+    onInited(payload?: { capabilities?: string[] }): Promise<void>
+    runPollingCycle(lifecycle: number, connection: number): Promise<void>
+    reminderPoll: { run: () => Promise<void> }
+    assignmentPoll: { run: () => Promise<void> }
+  }
+  const order: string[] = []
+  listener.getActiveNotifications = async () => [{}]
+  listener.makeEffect = async () => {
+    order.push("ordinary")
+  }
+  target.assignmentPoll = {
+    run: async () => {
+      order.push("assignment")
+    },
+  }
+  target.reminderPoll = {
+    run: async () => {
+      order.push("200 reminder reports")
+    },
+  }
+  t.mock.method(console, "log", () => undefined)
+  await target.onInited({ capabilities: ["application-assignments-v1"] })
+  await target.runPollingCycle(
+    generations.lifecycleGeneration,
+    generations.connectGeneration
+  )
+  assert.deepEqual(order, ["ordinary", "assignment"])
+  order.length = 0
+  await target.onInited({ capabilities: ["therapy-reminders-v1"] })
+  await target.runPollingCycle(
+    generations.lifecycleGeneration,
+    generations.connectGeneration
+  )
+  assert.deepEqual(order, ["ordinary", "200 reminder reports"])
+  order.length = 0
+  await target.onInited({ capabilities: [] })
+  await target.runPollingCycle(
+    generations.lifecycleGeneration,
+    generations.connectGeneration
+  )
+  assert.deepEqual(order, ["ordinary"])
+})
